@@ -267,9 +267,21 @@
       }
       return cands[cands.length - 1];
     }
+    function linksDoMenu() {
+      return deepAll('a[href*="#/lessons/"]').filter(a => a.closest('[class*=sidebar], nav, [class*=outline], [class*=menu]'));
+    }
     function lessonPosition() {
-      // "LIÇÃO 1 DE 6" no topo da lição (Rise novo). Retorna null se não houver.
-      const m = (document.body.innerText || '').match(/(?:LIÇÃO|LICAO|LESSON)\s+(\d+)\s+(?:DE|OF)\s+(\d+)/i);
+      // 1º: pelo endereço (#/lessons/<id>) comparado com o menu lateral: sempre certo.
+      const id = (location.hash.match(/#\/lessons\/([^/?#]+)/) || [])[1];
+      if (id) {
+        const ids = [...new Set(linksDoMenu().map(a => (a.getAttribute('href').match(/#\/lessons\/([^/?#]+)/) || [])[1]).filter(Boolean))];
+        const i = ids.indexOf(id);
+        if (i >= 0) return { atual: i + 1, total: ids.length, ids };
+      }
+      // 2º: texto "LIÇÃO 1 DE 6", mas só de elementos VISÍVEIS (o Rise deixa a lição anterior escondida na página).
+      const el = deepAll('span, div, p, h1, h2, h3, h4').filter(visible)
+        .find(e => e.children.length === 0 && /(?:LIÇÃO|LICAO|LESSON)\s+\d+\s+(?:DE|OF)\s+\d+/i.test(textOf(e)));
+      const m = el && textOf(el).match(/(?:LIÇÃO|LICAO|LESSON)\s+(\d+)\s+(?:DE|OF)\s+(\d+)/i);
       return m ? { atual: Number(m[1]), total: Number(m[2]) } : null;
     }
 
@@ -335,6 +347,14 @@
           const pos = lessonPosition();
           const itens = deepAll('a[class*=outline-section-item__link], a[class*=outline__link], [class*=nav-sidebar] a')
             .filter(a => textOf(a) && !/toggle/.test(a.className || ''));
+          if (pos && pos.ids && pos.atual < pos.total) {
+            // Vai direto pelo endereço da próxima lição (mais confiável que clicar no menu).
+            status(`Indo para a lição ${pos.atual + 1} de ${pos.total} pelo menu...`);
+            location.hash = '#/lessons/' + pos.ids[pos.atual];
+            parado = 0;
+            await sleep(3000);
+            continue;
+          }
           if (pos && pos.atual < pos.total && itens[pos.atual]) {
             status('Indo pelo menu lateral para: ' + textOf(itens[pos.atual]).slice(0, 50));
             itens[pos.atual].click();
