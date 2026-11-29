@@ -575,30 +575,34 @@
       return r;
     }
 
-    function diagnostico() {
+    async function diagnostico() {
+      // Cada item é medido à parte: se um der erro, os outros continuam (a lupa nunca trava).
+      const seguro = f => { try { return f(); } catch (e) { return 'erro: ' + e.message; } };
       const info = {
+        versao: seguro(() => chrome.runtime.getManifest().version),
         url: location.href,
         quadroPrincipal: IS_TOP,
-        ehAula: isAulaFrame(),
+        ehAula: seguro(isAulaFrame),
         tamanhoTexto: (document.body.innerText || '').length,
         amostraTexto: (document.body.innerText || '').slice(0, 400),
-        quadrosDentro: deepAll('iframe').map(f => (f.src || '').slice(0, 150) + ' | ' + Math.round(f.getBoundingClientRect().width) + 'px'),
-        contadorPaginas: pageCounter(),
-        setaProxima: (() => { const s = findPagerNext(); return s ? (s.tagName + ' | ' + textOf(s).slice(0, 20) + ' | ' + (s.className || '').toString().slice(0, 80)) : null; })(),
-        videos: deepAll('video').length,
-        midias: midiasDaPagina(),
-        botoes: deepAll('button, a, [role=button]').filter(visible).map(b => textOf(b).slice(0, 40) + ' | ' + (b.className || '').toString().slice(0, 60)).slice(0, 80),
-        expansiveis: deepAll('[aria-expanded]').length,
-        abas: deepAll('[role=tab]').length,
-        perguntas: findQuiz()
+        quadrosDentro: seguro(() => deepAll('iframe').map(f => (f.src || '').slice(0, 150) + ' | ' + Math.round(f.getBoundingClientRect().width) + 'px')),
+        contadorPaginas: seguro(pageCounter),
+        setaProxima: seguro(() => { const s = findPagerNext(); return s ? (s.tagName + ' | ' + textOf(s).slice(0, 20) + ' | ' + (s.className || '').toString().slice(0, 80)) : null; }),
+        videos: seguro(() => deepAll('video').length),
+        midias: seguro(midiasDaPagina),
+        botoes: seguro(() => deepAll('button, a, [role=button]').filter(visible).map(b => textOf(b).slice(0, 40) + ' | ' + (b.className || '').toString().slice(0, 60)).slice(0, 80)),
+        expansiveis: seguro(() => deepAll('[aria-expanded]').length),
+        abas: seguro(() => deepAll('[role=tab]').length),
+        perguntas: seguro(findQuiz),
+        textoDaAula: seguro(() => textoVisivel().slice(0, 1500))
       };
       const nome = 'diagnostico-' + (location.hostname + location.pathname).replace(/[^a-z0-9]+/gi, '-').slice(0, 60) + '.json';
-      // IA embutida do Chrome (Gemini Nano): grátis e local. Testa se este PC consegue usar.
-      iaDoChrome().then(ia => {
-        info.iaDoChrome = ia;
-        send({ cmd: 'download', course: 'diagnostico', files: [{ name: nome, content: JSON.stringify(info, null, 1), type: 'application/json' }] });
-        if (IS_TOP) status(`🔍 Diagnóstico salvo. IA do Chrome neste PC: ${ia.resumo}`, true);
-      });
+      // IA embutida do Chrome (Gemini Nano): grátis e local. No máximo 8 s esperando a resposta.
+      let ia;
+      try { ia = await comLimite(iaDoChrome(), 8000); } catch (e) { ia = { resumo: '❓ não respondeu (' + e.message + ')' }; }
+      info.iaDoChrome = ia;
+      send({ cmd: 'download', course: 'diagnostico', files: [{ name: nome, content: JSON.stringify(info, null, 1), type: 'application/json' }] });
+      if (IS_TOP) status(`🔍 Diagnóstico salvo em Downloads/AuxiliarAprendizado/diagnostico. IA do Chrome: ${ia.resumo}`, true);
     }
 
     // ---------- RESUMO automático (sem custo): IA do Chrome se houver; senão resumo simples ----------
@@ -712,7 +716,8 @@
             status('✅ Esta aula já foi resumida. Para refazer, clique em 📝 Resumo no Docs.', true); return;
           }
           await chrome.storage.local.set({ auxTrava: Date.now() });
-          await resumirParaDocs();
+          try { await resumirParaDocs(); }
+          catch (e) { status('⚠️ Erro ao resumir: ' + e.message + '. Clique em 🔍 e mande o arquivo para o Cleyton.', true); return; }
           auxResumidos[chave] = Date.now();
           await chrome.storage.local.set({ auxResumidos });
         })();
@@ -846,6 +851,12 @@
       box.addEventListener('click', async e => {
         const c = e.target.getAttribute && e.target.getAttribute('data-c');
         if (!c) return;
+        // A extensão se atualizou sozinha: este painel antigo ficou desligado. Recarrega a página para ligar o novo.
+        if (!(chrome.runtime && chrome.runtime.id)) {
+          setStatus('🔄 A extensão foi atualizada. Recarregando a página...');
+          setTimeout(() => location.reload(), 800);
+          return;
+        }
         if (c === 'min') { await aplicarMin(!(await chrome.storage.local.get('auxMin')).auxMin); return; }
         if (c === 'curso') { await iniciarCurso(); return; }
         if (c === 'stop') await chrome.storage.local.set({ auxCurso: null });
