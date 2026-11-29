@@ -416,7 +416,8 @@
       // (funciona também com seções e lições sem link). aria-label = "Completed" ou "55% Completed".
       const circ = deepAll('svg[class*=progress-circle--sidebar], [class*=progress-circle--sidebar]')
         .filter((e, i, arr) => arr.indexOf(e) === i && e.tagName.toLowerCase() === 'svg');
-      if (ordemLicoes && circ.length === ordemLicoes.length) {
+      licoesIncompletas.porCirculo = !!(ordemLicoes && circ.length === ordemLicoes.length);
+      if (licoesIncompletas.porCirculo) {
         return ordemLicoes.filter((id, i) => !/^(completed|concluíd|100\s*%)/i.test((circ[i].getAttribute('aria-label') || '').trim()));
       }
       const ids = [];
@@ -478,6 +479,20 @@
           continue;
         }
         parado++;
+        // Atalho: o menu já mostra esta lição concluída e sabemos a próxima pelos dados do curso -> vai direto
+        // (antes perdia ~1 min "procurando o caminho" no fim de cada lição).
+        {
+          const pos = lessonPosition();
+          const pend = pos && pos.doCurso ? licoesIncompletas() : null;
+          const idAtual = pos && pos.ids ? pos.ids[pos.atual - 1] : null;
+          if (pend && licoesIncompletas.porCirculo && idAtual && !pend.includes(idAtual) && pos.atual < pos.total) {
+            status(`✔ Lição ${pos.atual} concluída. Indo para a ${pos.atual + 1} de ${pos.total}...`);
+            location.hash = '#/lessons/' + pos.ids[pos.atual];
+            parado = 0;
+            await sleep(3000);
+            continue;
+          }
+        }
         // Antes de desistir, tenta saídas simples: End em todas as caixas, tocar vídeos de novo, setas.
         if (parado <= 4) {
           status(`Procurando o caminho (tentativa ${parado})...`);
