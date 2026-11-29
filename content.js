@@ -672,7 +672,36 @@
       if (lista) html.push('</ul>');
       return html.join('');
     }
+    // Aula com vídeos MP4 / PDFs (ex.: Uninter): o NotebookLM (grátis, conta Google) assiste e resume tudo.
+    async function materialDaAula() {
+      let m = midiasDaPagina();
+      // Uninter: o endereço do vídeo só aparece depois de abrir a lista ("Vídeo 1"). Abre, anota e pausa.
+      const item1 = document.querySelector('.videoModal-playitem[data-id="1"], .videoModal-playitem');
+      if (!m.vids.some(v => /\.mp4/i.test(v)) && item1) {
+        item1.click();
+        await sleep(3500);
+        deepAll('video').forEach(v => { v.muted = true; try { v.pause(); } catch (e) { /* ok */ } });
+        m = midiasDaPagina();
+        const fechar = document.querySelector('.videoModal-close');
+        if (fechar) fechar.click();
+      }
+      const pdfs = [...new Set(m.links.map(l => l.h).filter(h => /\.pdf(\?|$)/i.test(h)))];
+      const videos = [...new Set(m.vids.filter(v => /\.mp4(\?|$)/i.test(v)))];
+      const t = textoVisivel();
+      const disc = (t.split('\n').map(l => l.trim()).find(l => l.length > 5 && l === l.toUpperCase() && /[A-Z]/.test(l)) || clean(document.title || '')).slice(0, 80);
+      const n = (t.match(/AULA\s*\n?\s*(\d{1,2})\b/i) || [])[1];
+      const titulo = (disc ? disc.charAt(0) + disc.slice(1).toLowerCase() : 'Aula') + (n ? ' – Aula ' + (+n) : '') + ' (resumo)';
+      return { pdfs, videos, titulo, texto: t };
+    }
     async function resumirParaDocs() {
+      const mat = await materialDaAula();
+      if (mat.videos.length || mat.pdfs.length) {
+        const r = resumoSimples(mat.texto); // reserva, se o NotebookLM falhar
+        status(`📚 Mandando a aula para o NotebookLM (${mat.videos.length ? 'vídeos + ' : ''}${mat.pdfs.length} PDF)...`, true);
+        send({ cmd: 'notebookJob', job: { titulo: mat.titulo, pdfs: mat.pdfs, videos: mat.videos,
+          htmlReserva: `<h1>${esc(mat.titulo)}</h1><p><i>Resumo simples (o NotebookLM não respondeu).</i></p>` + mdParaHtml(r.md) } });
+        return 'notebook';
+      }
       const titulo = clean(document.title || location.hostname);
       const paginas = await percorrerPaginas();
       const texto = paginas.map(p => p.texto).join('\n\n');
@@ -721,11 +750,13 @@
             send({ cmd: 'aulaPronta' }); return;
           }
           await chrome.storage.local.set({ auxTrava: Date.now() });
-          try { await resumirParaDocs(); }
+          let via;
+          try { via = await resumirParaDocs(); }
           catch (e) { status('⚠️ Erro ao resumir: ' + e.message + '. Clique em 🔍 e mande o arquivo para o Cleyton.', true);
             send({ cmd: 'aulaPronta' }); return; }
           auxResumidos[chave] = Date.now();
           await chrome.storage.local.set({ auxResumidos });
+          if (via === 'notebook') return; // o NotebookLM avisa quando terminar
           await sleep(6000); // dá tempo de o Google Docs abrir antes de fechar a aula
           send({ cmd: 'aulaPronta' });
         })();
@@ -806,6 +837,145 @@
         aviso('Clique dentro do documento e aperte Ctrl+V para colar o resumo.');
       } catch (e) {
         aviso('Não consegui colar sozinho. Clique no documento e aperte Ctrl+V (o resumo está copiado).');
+      }
+    })();
+  }
+
+  // =====================================================================
+  //  NOTEBOOKLM (Gemini Notebook): cria o caderno, põe PDFs e vídeos, pede o resumo e manda para o Docs
+  // =====================================================================
+  if (IS_TOP && /(^|\.)notebook(lm)?\.google\.com$/.test(location.hostname)) {
+    (async () => {
+      let job = null;
+      try { job = await chrome.runtime.sendMessage({ cmd: 'souONotebook' }); } catch (e) { return; }
+      if (!job) return; // aba aberta pela pessoa: não mexe em nada
+      const aviso = t => {
+        let b = document.getElementById('aux-aviso-nb');
+        if (!b) { b = document.createElement('div'); b.id = 'aux-aviso-nb'; document.body.appendChild(b);
+          Object.assign(b.style, { position: 'fixed', bottom: '20px', left: '20px', zIndex: 2147483647, background: '#fff', color: '#222',
+            border: '2px solid #e8202a', borderRadius: '10px', padding: '10px 14px', font: '14px Arial', maxWidth: '380px',
+            boxShadow: '0 4px 16px rgba(0,0,0,.35)' }); }
+        b.textContent = '👓 ' + t;
+      };
+      const esperar = async (fn, ms = 30000, passo = 500) => {
+        const fim = Date.now() + ms;
+        while (Date.now() < fim) { const r = fn(); if (r) return r; await sleep(passo); }
+        return null;
+      };
+      const rotulo = b => ((b.getAttribute('aria-label') || '') + ' ' + textOf(b)).trim();
+      const botao = re => deepAll('button, [role=button], a').filter(b => visible(b) && !b.disabled).find(b => re.test(rotulo(b)));
+      const clicarReal = async el => {
+        el.scrollIntoView({ block: 'center' }); await sleep(400);
+        const r = el.getBoundingClientRect();
+        const resp = await chrome.runtime.sendMessage({ cmd: 'cliqueReal', x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+        if (!resp || !resp.ok) throw new Error('clique: ' + (resp && resp.erro));
+        await sleep(1200);
+      };
+      const dialogoAberto = () => botao(/enviar arquivos|upload files|carregar arquivos/i);
+      const abrirDialogo = async () => {
+        if (dialogoAberto()) return true;
+        const add = await esperar(() => botao(/adicionar fonte|add source|^\+?\s*fontes$|^add$/i), 20000);
+        if (!add) return false;
+        await clicarReal(add);
+        return !!(await esperar(dialogoAberto, 15000));
+      };
+      const fecharDialogo = async () => { const f = botao(/^fechar$|^close$/i); if (f && dialogoAberto()) { f.click(); await sleep(800); } };
+      const ocupado = () => deepAll('mat-spinner, mat-progress-spinner, [role=progressbar], .mat-mdc-progress-spinner').filter(visible).length;
+      const mensagem = (re, timeout) => new Promise(res => {
+        const h = e => { if (e.source === window && e.data && re(e.data)) { window.removeEventListener('message', h); res(e.data); } };
+        window.addEventListener('message', h);
+        setTimeout(() => { window.removeEventListener('message', h); res(null); }, timeout);
+      });
+      try {
+        // 1) notebook novo
+        if (!/\/notebook\//.test(location.pathname)) {
+          aviso('Criando um caderno no NotebookLM para a aula...');
+          const novo = await esperar(() => botao(/novo notebook|new notebook|criar notebook|create new|criar novo/i), 40000);
+          if (!novo) throw new Error('não achei o botão "Novo notebook"');
+          await clicarReal(novo);
+          if (!(await esperar(() => /\/notebook\//.test(location.pathname), 30000))) throw new Error('o caderno não abriu');
+          await sleep(3000);
+        }
+        // 2) PDFs pela opção "Sites" (links)
+        if (job.pdfs && job.pdfs.length) {
+          aviso('Colocando a apostila e os slides (PDF)...');
+          if (await abrirDialogo()) {
+            const sites = botao(/\bsites?\b|websites?|link/i);
+            if (sites) {
+              await clicarReal(sites);
+              const caixa = await esperar(() => deepAll('textarea').filter(visible).find(t => !t.closest('query-box')), 10000);
+              if (caixa) {
+                caixa.focus(); caixa.value = job.pdfs.join('\n'); caixa.dispatchEvent(new Event('input', { bubbles: true }));
+                await sleep(800);
+                const ins = await esperar(() => botao(/^inserir$|^insert$|^adicionar$/i), 10000);
+                if (ins) { await clicarReal(ins); await sleep(4000); }
+              }
+            }
+          }
+        }
+        // 3) vídeos, um por vez (o arquivo é entregue sem abrir janela, pelo notebook-hook.js)
+        let i = 0;
+        for (const url of job.videos || []) {
+          i++;
+          aviso(`Baixando o vídeo ${i} de ${job.videos.length}...`);
+          const pronto = mensagem(d => 'auxVideoPronto' in d, 5 * 60 * 1000);
+          window.postMessage({ auxPrepararVideo: { url, nome: `${job.titulo.replace(/ \(resumo\)$/, '')} - video ${i}.mp4` } }, '*');
+          const p = await pronto;
+          if (!p || !p.auxVideoPronto) continue;
+          aviso(`Enviando o vídeo ${i} de ${job.videos.length} para o NotebookLM...`);
+          if (!(await abrirDialogo())) continue;
+          const entregue = mensagem(d => d.auxVideoEntregue, 20000);
+          await clicarReal(dialogoAberto());
+          await entregue;
+          await sleep(3000);
+        }
+        await fecharDialogo();
+        // 4) espera o NotebookLM terminar de ler/transcrever tudo
+        aviso('O NotebookLM está assistindo os vídeos e lendo os PDFs. Pode levar alguns minutos...');
+        await sleep(8000);
+        let livre = 0;
+        const fim = Date.now() + 25 * 60 * 1000;
+        while (Date.now() < fim && livre < 3) { livre = ocupado() ? 0 : livre + 1; await sleep(4000); }
+        // 5) pede o resumo para a prova
+        aviso('Pedindo o resumo para a prova...');
+        const caixa = await esperar(() => document.querySelector('query-box textarea'), 30000);
+        if (!caixa) throw new Error('não achei a caixa de pergunta');
+        const antes = document.querySelectorAll('chat-message').length;
+        caixa.focus();
+        caixa.value = 'Faça um RESUMO PARA PROVA desta aula, em português do Brasil, usando TODAS as fontes (as videoaulas, a apostila e os slides). ' +
+          'Organize assim: 1) Visão geral em 3 linhas; 2) Um tópico por tema da aula, com definições, nomes, datas, leis, números e passos exatos; ' +
+          '3) Tabela "Números, siglas e leis para decorar"; 4) 10 perguntas de treino com a resposta logo abaixo. ' +
+          'Seja enxuto (cerca de 2 páginas) e não copie o texto: explique com suas palavras.';
+        caixa.dispatchEvent(new Event('input', { bubbles: true }));
+        await sleep(800);
+        const enviar = await esperar(() => [...document.querySelectorAll('query-box button')].find(b => /enviar|submit|send/i.test(rotulo(b)) && !b.disabled), 15000);
+        if (!enviar) throw new Error('botão Enviar não liberou');
+        enviar.click();
+        // 6) espera a resposta terminar (texto parado por ~8 s)
+        aviso('O NotebookLM está escrevendo o resumo...');
+        await esperar(() => document.querySelectorAll('chat-message').length >= antes + 2, 60000);
+        let anterior = '', parado = 0;
+        const fimR = Date.now() + 6 * 60 * 1000;
+        let viewer = null;
+        while (Date.now() < fimR && parado < 4) {
+          const msgs = document.querySelectorAll('chat-message');
+          viewer = msgs[msgs.length - 1] && msgs[msgs.length - 1].querySelector('labs-tailwind-doc-viewer, .message-text-content');
+          const t = viewer ? viewer.innerText : '';
+          parado = t && t === anterior && t.length > 200 ? parado + 1 : 0;
+          anterior = t;
+          await sleep(2000);
+        }
+        if (!viewer || anterior.length < 200) throw new Error('a resposta não veio');
+        const copia = viewer.cloneNode(true);
+        copia.querySelectorAll('button, mat-icon, .citation-marker').forEach(x => x.remove());
+        const html = `<h1>${job.titulo.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</h1>` +
+          `<p><i>Resumo feito pelo NotebookLM com ${(job.videos || []).length} vídeo(s) e ${(job.pdfs || []).length} PDF(s) em ${new Date().toLocaleString('pt-BR')}. ` +
+          `O caderno com as fontes fica no NotebookLM (dá para pedir mapa mental, cartões e perguntas lá).</i></p>` + copia.innerHTML;
+        aviso('✅ Resumo pronto! Abrindo o Google Docs...');
+        chrome.runtime.sendMessage({ cmd: 'notebookPronto', ok: true, html, texto: copia.innerText });
+      } catch (e) {
+        aviso('⚠️ NotebookLM não deu certo (' + e.message + '). Vou salvar o resumo simples no Docs.');
+        chrome.runtime.sendMessage({ cmd: 'notebookPronto', ok: false });
       }
     })();
   }
