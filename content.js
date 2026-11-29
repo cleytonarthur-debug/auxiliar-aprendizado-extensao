@@ -77,10 +77,17 @@
         await sleep(350);
         if (!moveu) break;
       }
-      // Garante: leva o último bloco à tela (dispara carregamento preguiçoso).
-      const blocos = deepAll('[class*=block], section, article').filter(visible);
+      // O Rise só conta a lição quando CADA bloco passa pela tela: leva um por um, com pausa,
+      // do primeiro ao último (pular direto para o fim deixava lições "pela metade").
+      const blocos = deepAll('[data-block-id], [class*=block-wrapper], .blocks-lesson > *, section, article')
+        .filter(el => visible(el) && !el.closest('#aux-aprendizado'));
+      for (const b of blocos) {
+        if (!running) break;
+        b.scrollIntoView({ block: 'center' });
+        await sleep(250);
+      }
       if (blocos.length) blocos[blocos.length - 1].scrollIntoView({ block: 'end' });
-      await sleep(500);
+      await sleep(800);
     }
 
     function findQuiz() {
@@ -378,6 +385,21 @@
       return m ? { atual: Number(m[1]), total: Number(m[2]) } : null;
     }
 
+    // Lições do menu lateral do Rise que ainda não têm o "✓" (classe --complete).
+    const revisitas = {};
+    function licoesIncompletas() {
+      const ids = [];
+      for (const a of deepAll('a[href*="#/lessons/"]')) {
+        const item = a.closest('[class*=outline-item]');
+        if (!item || !a.closest('[class*=sidebar]')) continue;
+        const id = (a.getAttribute('href').match(/#\/lessons\/([^/?#]+)/) || [])[1];
+        const feito = /--complete/.test(item.className || '') || !!item.querySelector('[class*=--complete]') ||
+          [...item.querySelectorAll('[aria-label]')].some(e => /^(completed|concluíd)/i.test(e.getAttribute('aria-label')));
+        if (id && !feito && !ids.includes(id)) ids.push(id);
+      }
+      return ids;
+    }
+
     async function assistir() {
       if (running) return;
       running = true;
@@ -473,6 +495,17 @@
             running = false;
             status(`⚠️ Travei na lição ${pos.atual} de ${pos.total} (não achei o próximo botão). Clique 🔍 e me mande o arquivo.`, true);
             return;
+          }
+          // Última lição: antes de terminar, volta nas lições que o menu ainda mostra incompletas
+          // (ex.: o curso retomou do meio e as primeiras ficaram pela metade). No máximo 2 voltas por lição.
+          const pend = licoesIncompletas().filter(id => (revisitas[id] || 0) < 2);
+          if (pend.length) {
+            revisitas[pend[0]] = (revisitas[pend[0]] || 0) + 1;
+            status(`↩ Voltando numa lição que ficou incompleta (${pend.length} pendente${pend.length > 1 ? 's' : ''})...`);
+            location.hash = '#/lessons/' + pend[0];
+            parado = 0; ultimaLicao = ''; voltasNaLicao = 0;
+            await sleep(3000);
+            continue;
           }
           break;
         }
