@@ -101,7 +101,7 @@ Assim o Claude não precisa abrir o site, e você gasta bem menos tokens.
    - Se o Windows avisar "O Windows protegeu o computador", clique em **Mais informações → Executar assim mesmo**.
 3. O Chrome abre na página de extensões e aparece uma mensagem com 3 passos:
    ligar **Modo do desenvolvedor**, **Carregar sem compactação** e colar o caminho (já fica copiado) → **Selecionar pasta**.
-4. Pronto. A cada 10 minutos o PC confere se há versão nova no OneDrive e atualiza sozinho.
+4. Pronto. A cada 10 minutos o PC confere se há versão nova (no GitHub do Cleyton) e atualiza sozinho.
    Ninguém precisa reinstalar.
 
 **Para mandar um problema:** clique 🔍 no painel e envie o arquivo `Downloads\AuxiliarAprendizado\...\diagnostico-aula.json`
