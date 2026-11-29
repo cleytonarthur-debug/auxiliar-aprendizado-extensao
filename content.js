@@ -540,10 +540,13 @@
         .forEach(e => (e.innerText || '').split('\n').forEach(l => { l = l.trim(); if (l) lixo.add(l); }));
       return limpa((raiz.innerText || '').split('\n').filter(l => !lixo.has(l.trim())).join('\n'));
     }
+    var pararLeitura = false;
     async function percorrerPaginas() {
       const paginas = [];
       let ultimo = '', iguais = 0;
+      pararLeitura = false;
       for (let i = 0; i < 120; i++) {
+        if (pararLeitura) { status('⏸ Leitura parada.', true); break; }
         const c = pageCounter();
         const t = textoVisivel();
         if (t && t !== ultimo) { paginas.push({ n: c ? c.atual : paginas.length + 1, texto: t }); ultimo = t; iguais = 0; }
@@ -701,6 +704,7 @@
     }
 
     chrome.runtime.onMessage.addListener(msg => {
+      if (msg.cmd === 'stop') pararLeitura = true; // ⏸ também interrompe a leitura das páginas
       if (msg.cmd === 'diag') { // diagnóstico vale para qualquer quadro com conteúdo
         if (IS_TOP || (document.body && (document.body.innerText || '').length > 50)) diagnostico();
         return;
