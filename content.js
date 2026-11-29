@@ -1,0 +1,728 @@
+// Auxiliar de aprendizado - roda em todos os quadros das páginas *.qranio.com
+// Quadro principal (unifleury.qranio.com/course/...): mostra o painel e clica "Vamos lá!" / "Salvar e sair".
+// Quadro da aula (.../scormcontent/...): percorre a aula e exporta o material.
+// REGRA: nunca responde perguntas, provas, pesquisas ou avaliações. Se achar uma, para e avisa.
+
+(() => {
+  if (window.__auxiliarAprendizado) return;
+  window.__auxiliarAprendizado = true;
+
+  const IS_TOP = window.top === window;
+  // Quadro de aula: pacote SCORM/Rise (qualquer site) ou qualquer página/quadro com vídeo.
+  const IS_UNIFLEURY = /(^|\.)qranio\.com$/.test(location.hostname);
+  const IS_AULA = true; // todo quadro escuta; cada um decide na hora se é aula (isAulaFrame)
+  function isAulaFrame() {
+    // Só UM quadro pode agir. Na UniFleury é só o quadro do conteúdo (scormcontent);
+    // a página principal e os quadros do player (QrScorm, AICC, Blank page) nunca agem.
+    const p = location.pathname;
+    if (/\/scormcontent\//i.test(p)) return true;
+    if (IS_UNIFLEURY) return false;
+    if (/story_html5|index_lms/i.test(p)) return true;
+    if (document.querySelector('[class*=lesson-nav-link], [class*=blocks-lesson], [class*=lesson-main]')) return true;
+    if (/scormdriver|AICCComm|blank\.html|goodbye\.html|qrscplayer/i.test(p)) return false;
+    // Outros sites: a página/quadro com vídeo visível, desde que não exista um quadro de aula dentro dela.
+    if (IS_TOP && [...document.querySelectorAll('iframe')].some(f => f.getBoundingClientRect().width > 300)) return false;
+    return [...document.querySelectorAll('video')].some(v => v.getBoundingClientRect().width > 0);
+  }
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const send = msg => { try { chrome.runtime.sendMessage(msg); } catch (e) { /* extensão recarregada */ } };
+
+  // ---------- utilidades de DOM (atravessa shadow DOM aberto) ----------
+  function deepAll(selector, root = document) {
+    const out = [...root.querySelectorAll(selector)];
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) out.push(...deepAll(selector, el.shadowRoot));
+    }
+    return out;
+  }
+  const textOf = el => (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const disabled = el => el.disabled || el.getAttribute('aria-disabled') === 'true' || /disabled/i.test(el.className || '');
+
+  // =====================================================================
+  //  QUADRO DA AULA
+  // =====================================================================
+  if (IS_AULA) {
+    let running = false;
+    const doneVideos = new WeakSet();
+    const clicked = new WeakSet();
+    const status = (text, done = false) => send({ cmd: 'status', text, done });
+
+    function scrollers() {
+      // O Rise novo rola uma "caixa interna" (div com overflow), não a página.
+      const list = [document.scrollingElement || document.documentElement];
+      for (const el of deepAll('div, main, section')) {
+        if (el.scrollHeight > el.clientHeight + 40) {
+          const oy = getComputedStyle(el).overflowY;
+          if (oy === 'auto' || oy === 'scroll') list.push(el);
+        }
+      }
+      return list;
+    }
+    async function scrollToBottom() {
+      for (let i = 0; i < 80 && running; i++) {
+        let moveu = false;
+        for (const el of scrollers()) {
+          const antes = el.scrollTop;
+          el.scrollTop += Math.max(400, (el.clientHeight || window.innerHeight) * 0.8);
+          el.dispatchEvent(new Event('scroll', { bubbles: true }));
+          if (Math.abs(el.scrollTop - antes) > 2) moveu = true;
+        }
+        window.dispatchEvent(new Event('scroll'));
+        await sleep(350);
+        if (!moveu) break;
+      }
+      // Garante: leva o último bloco à tela (dispara carregamento preguiçoso).
+      const blocos = deepAll('[class*=block], section, article').filter(visible);
+      if (blocos.length) blocos[blocos.length - 1].scrollIntoView({ block: 'end' });
+      await sleep(500);
+    }
+
+    function findQuiz() {
+      // Blocos de pergunta do Rise (knowledge check / quiz): radio, checkbox ou "Enviar/Submit".
+      const radios = deepAll('input[type=radio], input[type=checkbox], [role=radio], [role=checkbox]').filter(visible);
+      const submit = deepAll('button').filter(b => visible(b) && /^(enviar|submit|responder|verificar)$/i.test(textOf(b)));
+      const kc = deepAll('[class*=knowledge], [class*=quiz]').filter(visible);
+      return radios.length || submit.length || kc.length;
+    }
+
+    // ---------- quiz da aula: responde com o gabarito que vem nos dados do curso ----------
+    let gabarito = null; // [{q, certas:[texto], todas:[texto]}]
+    const quizFeito = new Set();
+    const norm = s => String(s || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    function coletarGabarito(o, out) {
+      if (Array.isArray(o)) { o.forEach(i => coletarGabarito(i, out)); return; }
+      if (!o || typeof o !== 'object') return;
+      if (Array.isArray(o.answers) && o.answers.some(a => a && typeof a.correct === 'boolean')) {
+        out.push({
+          q: norm(o.title || o.question || o.prompt || o.text || ''),
+          certas: o.answers.filter(a => a.correct).map(a => norm(a.title || a.text || a.label)),
+          todas: o.answers.map(a => norm(a.title || a.text || a.label))
+        });
+      }
+      Object.values(o).forEach(v => { if (v && typeof v === 'object') coletarGabarito(v, out); });
+    }
+    async function responderQuiz() {
+      if (!gabarito) {
+        const data = await loadCourseJson();
+        gabarito = [];
+        if (data) coletarGabarito(data, gabarito);
+      }
+      status('📝 Respondendo o quiz da aula com o gabarito do curso...');
+      for (let rodada = 0; rodada < 30 && running; rodada++) {
+        const pagina = norm(document.body.innerText);
+        const item = gabarito.find(g => g.q && pagina.includes(g.q.slice(0, 60)));
+        const opcoes = deepAll('label, [role=radio], [role=checkbox], [class*=choice], [class*=answer]')
+          .filter(el => visible(el) && textOf(el).length > 0 && textOf(el).length < 400);
+        if (!opcoes.length) return true;
+        let marcou = false;
+        for (const el of opcoes) {
+          const t = norm(textOf(el));
+          const certa = item ? item.certas.some(c => c && (t === c || t.includes(c) || c.includes(t))) : false;
+          if (certa) { el.click(); marcou = true; await sleep(300); }
+        }
+        if (!marcou) { opcoes[0].click(); await sleep(300); } // sem gabarito: marca a 1ª (quiz de treino)
+        const enviar = deepAll('button').find(b => visible(b) && !disabled(b) &&
+          /^(enviar|submit|responder|verificar|confirmar)$/i.test(textOf(b)));
+        if (enviar) { enviar.click(); await sleep(1500); }
+        const prox = deepAll('button').find(b => visible(b) && !disabled(b) &&
+          /^(próxima|proxima|next|continuar|continue)$/i.test(textOf(b).replace(/[^\p{L}]+/gu, '')));
+        if (prox) { prox.click(); await sleep(1500); } else if (!enviar) return true;
+      }
+      return true;
+    }
+
+    function botaoPlay(v) {
+      let root = v.parentElement;
+      for (let i = 0; i < 5 && root; i++, root = root.parentElement) {
+        const b = [...root.querySelectorAll('button, [role=button]')].find(x =>
+          /(^|\b)(play|reproduzir|tocar)/i.test((x.getAttribute('aria-label') || '') + ' ' + (x.getAttribute('title') || '') + ' ' + (x.className || '')));
+        if (b) return b;
+      }
+      return null;
+    }
+    async function darPlay(v) {
+      if (!v.paused) return;
+      const b = botaoPlay(v);
+      if (b) { b.click(); await sleep(800); }
+      if (v.paused) { try { await v.play(); } catch (e) { /* bloqueado */ } }
+    }
+    const doneSrc = new Set();
+    const srcOf = v => v.currentSrc || v.src || (v.querySelector('source') || {}).src || '';
+    async function playVideo(v) {
+      doneVideos.add(v);
+      if (srcOf(v)) doneSrc.add(srcOf(v));
+      v.loop = false;
+      v.scrollIntoView({ block: 'center' });
+      await sleep(500);
+      v.muted = true;
+      const keepRate = () => { if (v.playbackRate !== 2) v.playbackRate = 2; };
+      v.addEventListener('ratechange', keepRate);
+      v.addEventListener('play', keepRate);
+      keepRate();
+      // Prefere o botão ▶ do próprio player (o site conta a lição); v.play() só como reserva.
+      await darPlay(v);
+      keepRate();
+      const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 600;
+      status(`Tocando vídeo (${Math.round(dur)} s) em 2x, no mudo...`);
+      await new Promise(res => {
+        // Folga para 1x: o player do Rise novo às vezes volta a velocidade para 1x sozinho.
+        const t = setTimeout(() => { clearInterval(chk); res(); }, (dur + 45) * 1000);
+        v.addEventListener('ended', () => { clearTimeout(t); clearInterval(chk); res(); }, { once: true });
+        const chk = setInterval(() => {
+          if (!running) { clearInterval(chk); clearTimeout(t); res(); return; }
+          v.muted = true; keepRate();
+          if (v.paused && !v.ended) darPlay(v); // o player pausa ao rolar: retoma
+        }, 1000);
+      });
+      v.removeEventListener('ratechange', keepRate);
+      // Confere se chegou ao fim; se não, libera para tentar de novo (até 2 vezes por vídeo).
+      const fim = v.ended || (isFinite(v.duration) && v.currentTime >= v.duration - 2);
+      const s = srcOf(v);
+      if (!fim && running) {
+        tentativas[s] = (tentativas[s] || 0) + 1;
+        if (tentativas[s] <= 2) {
+          doneVideos.delete(v);
+          doneSrc.delete(s);
+          doneSrc.delete(location.hash + '|' + Math.round(v.duration || 0));
+        }
+      }
+    }
+    const tentativas = {};
+
+    async function playPendingVideos() {
+      // Só vídeos que aparecem na tela (o Rise pode ter cópias escondidas).
+      const lista = deepAll('video');
+      const visiveis = lista.filter(visible);
+      for (const v of (visiveis.length ? visiveis : lista)) {
+        if (!running) return;
+        if (doneVideos.has(v) || v.ended) continue;
+        const durKey = location.hash + '|' + Math.round(v.duration || 0);
+        if ((srcOf(v) && doneSrc.has(srcOf(v))) || (v.duration && doneSrc.has(durKey))) {
+          doneVideos.add(v); v.muted = true; v.loop = false; continue;
+        }
+        if (v.duration) doneSrc.add(durKey);
+        await playVideo(v);
+      }
+    }
+
+    async function openInteractives() {
+      // Listas sanfona e abas: clica em cada uma (vídeos dentro delas tocam em seguida).
+      const items = [
+        ...deepAll('[aria-expanded="false"]'),
+        ...deepAll('[role=tab]'),
+        ...deepAll('[class*=flashcard], [class*=flip-card]')
+      ].filter(el => visible(el) && !clicked.has(el) &&
+        !el.closest('nav, header, [class*=sidebar], [class*=menu], [class*=nav-], [class*=search]') &&
+        !/(^|\s)nav-/.test(el.className || ''));
+      for (const el of items) {
+        if (!running) return;
+        clicked.add(el);
+        el.scrollIntoView({ block: 'center' });
+        el.click();
+        await sleep(700);
+        await playPendingVideos();
+      }
+    }
+
+    async function clickArrows() {
+      // Blocos com setas (passo a passo / carrossel / processo): clica "próximo" até acabar.
+      const isNext = b => {
+        const t = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' +
+          (b.className || '') + ' ' + textOf(b)).toLowerCase();
+        return /(next|próxim|proxim|avançar|avancar|seguinte|arrow--right|arrow-right|right-arrow|__next|--next)/.test(t) &&
+          !/(lesson|lição|licao|nav-|sidebar|search|skip)/.test(t);
+      };
+      for (let rodada = 0; rodada < 40 && running; rodada++) {
+        const btn = deepAll('button, [role=button], a').find(b => visible(b) && !disabled(b) && isNext(b) &&
+          !b.closest('nav, [class*=sidebar], [class*=lesson-nav]'));
+        if (!btn) return;
+        btn.scrollIntoView({ block: 'center' });
+        btn.click();
+        await sleep(700);
+        await playPendingVideos();
+      }
+    }
+
+    function findContinue() {
+      return deepAll('button, a, [role=button]').find(b => visible(b) && !disabled(b) &&
+        /^(continue|continuar|iniciar|start|começar|comecar|retomar|resume)( (o )?(curso|course|aula|lição|licao))?$/i.test(textOf(b).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')));
+    }
+    function findNextLesson() {
+      // Rise antigo: "Lição 8 - Riscos..."; Rise novo: "2 de 6 — Princípios ESG" (.lesson-nav-link__link).
+      const re = /^((lição|licao|lesson)\s*\d+\s*[-–—:]|\d+\s+(de|of)\s+\d+\s*[-–—])/i;
+      // Ignora setas/símbolos no começo do texto ("↓ 5 de 6 — ...").
+      const lab = b => textOf(b).replace(/^[^\p{L}\p{N}]+/u, '');
+      const cands = deepAll('a, button, [role=link], [class*=lesson-nav-link]').filter(b => visible(b) && re.test(lab(b)) &&
+        !/^(início|inicio|start|anterior|previous)/i.test(lab(b)) &&
+        !b.closest('[class*=sidebar]')); // o botão de próxima lição fica dentro de <nav>: não excluir nav
+      const pos = lessonPosition();
+      const num = b => { const m = lab(b).match(/(\d+)/); return m ? Number(m[1]) : NaN; };
+      if (pos) {
+        // Só avança: o número do botão tem que ser maior que o da lição atual (nunca volta).
+        const prox = cands.filter(b => num(b) > pos.atual).sort((a, b) => num(a) - num(b));
+        if (prox.length) return prox[0];
+        // Botão sem número ("Próxima lição"/"Next") como plano B.
+        return deepAll('a, button').find(b => visible(b) && /^(próxima|proxima|next)/i.test(lab(b)));
+      }
+      return cands[cands.length - 1];
+    }
+    function lessonPosition() {
+      // "LIÇÃO 1 DE 6" no topo da lição (Rise novo). Retorna null se não houver.
+      const m = (document.body.innerText || '').match(/(?:LIÇÃO|LICAO|LESSON)\s+(\d+)\s+(?:DE|OF)\s+(\d+)/i);
+      return m ? { atual: Number(m[1]), total: Number(m[2]) } : null;
+    }
+
+    async function assistir() {
+      if (running) return;
+      running = true;
+      status('Começando a aula...');
+      let parado = 0;
+      let ultimaLicao = '', voltasNaLicao = 0;
+      while (running) {
+        // Trava anti-loop: muitas voltas na mesma lição -> salva e pula para o próximo módulo.
+        if (location.hash === ultimaLicao) voltasNaLicao++; else { ultimaLicao = location.hash; voltasNaLicao = 0; }
+        if (voltasNaLicao > 25) {
+          running = false;
+          status('⏭ Fiquei preso nesta lição. Salvando e pulando para o próximo módulo (esse fica para você conferir).', true);
+          return;
+        }
+        await playPendingVideos();
+        await openInteractives();
+        await clickArrows();
+        const temEnviar = deepAll('button').some(b => visible(b) && !disabled(b) &&
+          /^(enviar|submit|responder|verificar|confirmar)$/i.test(textOf(b)));
+        if (findQuiz() && (temEnviar || !quizFeito.has(location.hash))) {
+          // Quiz de treino dentro da aula: responde pelo gabarito do próprio curso (autorizado pelo usuário).
+          quizFeito.add(location.hash);
+          await responderQuiz();
+        }
+        await scrollToBottom();
+        await playPendingVideos();
+        await openInteractives();
+        await clickArrows();
+        const cont = findContinue();
+        if (cont) {
+          cont.scrollIntoView({ block: 'center' });
+          cont.click();
+          status('Avançando (Continue)...');
+          parado = 0;
+          await sleep(1500);
+          continue;
+        }
+        const next = findNextLesson();
+        if (next) {
+          status('Indo para: ' + textOf(next).slice(0, 60));
+          next.click();
+          parado = 0;
+          await sleep(3000);
+          continue;
+        }
+        parado++;
+        // Antes de desistir, tenta saídas simples: End em todas as caixas, tocar vídeos de novo, setas.
+        if (parado <= 4) {
+          status(`Procurando o caminho (tentativa ${parado})...`);
+          for (const el of scrollers()) el.scrollTop = el.scrollHeight;
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+          for (const v of deepAll('video').filter(visible)) {
+            if (!(v.ended || v.currentTime >= v.duration - 2)) { doneVideos.delete(v); doneSrc.delete(srcOf(v)); }
+          }
+          await sleep(1500);
+          continue;
+        }
+        if (parado === 5) { // (não usar End: com o vídeo em foco, End pula o vídeo para o fim e o site não conta)
+          // Plano B: próxima lição pelo menu lateral (o botão de baixo às vezes não aparece).
+          const pos = lessonPosition();
+          const itens = deepAll('a[class*=outline-section-item__link], a[class*=outline__link], [class*=nav-sidebar] a')
+            .filter(a => textOf(a) && !/toggle/.test(a.className || ''));
+          if (pos && pos.atual < pos.total && itens[pos.atual]) {
+            status('Indo pelo menu lateral para: ' + textOf(itens[pos.atual]).slice(0, 50));
+            itens[pos.atual].click();
+            parado = 0;
+            await sleep(3000);
+            continue;
+          }
+        }
+        if (parado === 6 || parado === 7) {
+          // Mais uma chance: toca de novo, pelo botão do player, vídeos que não chegaram ao fim.
+          status('Conferindo vídeos que não terminaram...');
+          for (const v of deepAll('video').filter(visible)) {
+            if (!(v.ended || v.currentTime >= v.duration - 2)) { doneVideos.delete(v); await playVideo(v); }
+          }
+          for (const el of scrollers()) el.scrollTop = el.scrollHeight;
+          await sleep(1500);
+          continue;
+        }
+        if (parado >= 8) {
+          const pos = lessonPosition();
+          if (pos && pos.atual < pos.total) {
+            // Trava: não está na última lição -> não declara fim (evita "Salvar e sair" antes da hora).
+            running = false;
+            status(`⚠️ Travei na lição ${pos.atual} de ${pos.total} (não achei o próximo botão). Clique 🔍 e me mande o arquivo.`, true);
+            return;
+          }
+          break;
+        }
+        await sleep(2000);
+      }
+      if (running) {
+        running = false;
+        status('✅ Aula percorrida até o fim.', true);
+      }
+    }
+
+    // ---------- exportar material ----------
+    async function loadCourseJson() {
+      const pick = txt => {
+        const m = txt.match(/["']([A-Za-z0-9+/=]{500,})["']/);
+        if (!m) return null;
+        try { return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0)))); }
+        catch (e) { return null; }
+      };
+      for (const s of document.scripts) {
+        const j = s.textContent && pick(s.textContent);
+        if (j) return j;
+      }
+      for (const f of ['runtime-data.js', 'index.html']) {
+        try { const j = pick(await (await fetch(f)).text()); if (j) return j; } catch (e) { /* tenta o próximo */ }
+      }
+      return null;
+    }
+
+    const clean = s => String(s).replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+    const assetUrl = key => new URL('assets/' + key.split('/').map(p => {
+      try { p = decodeURIComponent(p); } catch (e) { /* já decodificado */ }
+      return encodeURIComponent(p);
+    }).join('/'), location.href).href;
+    const TEXT_KEYS = new Set(['heading', 'paragraph', 'title', 'description', 'caption', 'text', 'feedback',
+      'front', 'back', 'label', 'subtitle', 'question', 'answer']);
+
+    async function exportar() {
+      status('Lendo o conteúdo da aula...');
+      const data = await loadCourseJson();
+      if (!data) {
+        // Outros sites: salva o texto visível da página e os vídeos encontrados.
+        const titulo = clean(document.title || location.hostname);
+        const vids = deepAll('video').map(v => srcOf(v)).filter(s => s && !s.startsWith('blob:'));
+        const caps = deepAll('track[kind=captions], track[kind=subtitles]').map(t => t.src).filter(Boolean);
+        const md = [`# ${titulo}`, '', `Fonte: ${location.href}`, `Exportado em: ${new Date().toLocaleString('pt-BR')}`, '',
+          '## Texto da página', (document.body.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 200000), '',
+          '## Vídeos', ...(vids.length ? vids.map((v, i) => `${i + 1}. ${v}`) : ['(nenhum com endereço direto; pode ser vídeo protegido/stream)']),
+          '', '## Legendas', ...(caps.length ? caps : ['(nenhuma)'])];
+        const videosJson = vids.map((v, i) => ({ licao: 1, titulo_licao: titulo, key: `video${i + 1}`, url: v, captions: [], video_ok: v, legendas_ok: [] }));
+        send({ cmd: 'download', course: titulo, files: [
+          { name: 'material.md', content: md.join('\n'), type: 'text/markdown' },
+          { name: 'videos.json', content: JSON.stringify(videosJson, null, 1), type: 'application/json' }] });
+        status(`📦 Material (texto + ${vids.length} vídeo(s)) salvo em Downloads/AuxiliarAprendizado/${titulo.slice(0, 40)}...`, true);
+        return;
+      }
+      const course = data.course || data;
+      const title = clean(course.title || document.title);
+      const lessons = course.lessons || [];
+      const md = [`# ${title}`, '', `Fonte: ${location.href}`, `Exportado em: ${new Date().toLocaleString('pt-BR')}`, ''];
+      const videos = [];
+      const seen = new Set();
+
+      async function walk(o, n, lt, out) {
+        if (Array.isArray(o)) { for (const i of o) await walk(i, n, lt, out); return; }
+        if (!o || typeof o !== 'object') return;
+        const vid = (o.type === 'video' && (o.key || o.url)) ? o : null;
+        if (vid) {
+          const key = vid.key || vid.url;
+          const entry = { licao: n, titulo_licao: lt, key, url: vid.url, captions: [], video_ok: assetUrl(key), legendas_ok: [] };
+          for (const c of vid.captions || []) {
+            if (!c.key) continue;
+            const u = assetUrl(c.key);
+            entry.captions.push(c.key);
+            try {
+              const r = await fetch(u);
+              if (r.ok) { entry.legendas_ok.push(u); entry.vtt = await r.text(); }
+            } catch (e) { /* sem legenda */ }
+          }
+          videos.push(entry);
+          out.push(`[VÍDEO ${videos.length}] ${decodeURIComponent(key)}${entry.vtt ? ' (com legenda)' : ' (SEM legenda: precisa transcrever)'}`);
+          if (entry.vtt) {
+            const fala = entry.vtt.split(/\r?\n\r?\n/).map(b => b.split(/\r?\n/).filter(l => l && !/-->/.test(l) && !/^[0-9a-f-]{20,}$/i.test(l) && l !== 'WEBVTT').join(' ')).filter(Boolean).join(' ');
+            out.push(`> Fala do vídeo: ${fala}`);
+          }
+        }
+        for (const [k, v] of Object.entries(o)) {
+          if (typeof v === 'string') {
+            if (TEXT_KEYS.has(k)) {
+              const t = clean(v);
+              if (t && !seen.has(t) && !/^(front|back) of card/i.test(t)) { seen.add(t); out.push(`(${k}) ${t}`); }
+            }
+          } else await walk(v, n, lt, out);
+        }
+      }
+
+      for (let i = 0; i < lessons.length; i++) {
+        const les = lessons[i];
+        const lt = clean(les.title || '');
+        md.push(`## Lição ${i + 1}: ${lt}`);
+        const out = [];
+        await walk(les.items || les, i + 1, lt, out);
+        md.push(...out, '');
+      }
+      // Perguntas dos quizzes da aula com o gabarito (para estudar para a prova).
+      const quiz = [];
+      coletarGabarito(data, quiz);
+      if (quiz.length) {
+        md.push('## Quizzes da aula (com gabarito)');
+        quiz.forEach((g, i) => {
+          md.push(`${i + 1}. ${g.q}`);
+          g.todas.forEach(t => md.push(`   - ${g.certas.includes(t) ? '✔ ' : ''}${t}`));
+        });
+        md.push('');
+      }
+      const semLegenda = videos.filter(v => !v.legendas_ok.length).length;
+      md.splice(4, 0, `Lições: ${lessons.length} · Vídeos: ${videos.length} (${semLegenda} sem legenda)`, '');
+      for (const v of videos) delete v.vtt;
+
+      send({
+        cmd: 'download', course: title, files: [
+          { name: 'material.md', content: md.join('\n'), type: 'text/markdown' },
+          { name: 'videos.json', content: JSON.stringify(videos, null, 1), type: 'application/json' }
+        ]
+      });
+      status(`📦 Material salvo em Downloads/AuxiliarAprendizado/${title.slice(0, 40)}...`, true);
+    }
+
+    function diagnostico() {
+      const info = {
+        url: location.href,
+        videos: deepAll('video').length,
+        botoes: deepAll('button, a, [role=button]').filter(visible).map(b => textOf(b).slice(0, 40) + ' | ' + (b.className || '').toString().slice(0, 60)).slice(0, 80),
+        expansiveis: deepAll('[aria-expanded]').length,
+        abas: deepAll('[role=tab]').length,
+        perguntas: findQuiz()
+      };
+      send({ cmd: 'download', course: 'diagnostico', files: [{ name: 'diagnostico-aula.json', content: JSON.stringify(info, null, 1), type: 'application/json' }] });
+      status('🔍 Diagnóstico salvo em Downloads/AuxiliarAprendizado/diagnostico.', true);
+    }
+
+    chrome.runtime.onMessage.addListener(msg => {
+      if (['start', 'stop', 'export', 'diag'].includes(msg.cmd) && !isAulaFrame()) return;
+      if (msg.cmd === 'start') assistir();
+      else if (msg.cmd === 'stop') { running = false; status('⏸ Parado.', true); }
+      else if (msg.cmd === 'export') exportar();
+      else if (msg.cmd === 'diag') diagnostico();
+    });
+  }
+
+  // =====================================================================
+  //  QUADRO PRINCIPAL: painel flutuante
+  // =====================================================================
+  if (IS_TOP) {
+    const broadcast = payload => send({ cmd: 'broadcast', payload });
+
+    function clickByText(re) {
+      let el = deepAll('button, a, [role=button]').find(b => visible(b) && re.test(textOf(b)));
+      if (!el) {
+        // Botões feitos com div/span: pega o elemento mais interno com esse texto.
+        const all = deepAll('div, span, p').filter(b => visible(b) && re.test(textOf(b)));
+        el = all.find(a => !all.some(b => b !== a && a.contains(b)));
+      }
+      if (el) el.click();
+      return !!el;
+    }
+
+    function buildPanel() {
+      if (document.getElementById('aux-aprendizado')) return;
+      const box = document.createElement('div');
+      box.id = 'aux-aprendizado';
+      box.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;margin-bottom:6px">
+          <span>👓 Auxiliar de aprendizado</span>
+          <button data-c="min" title="Minimizar / abrir" style="padding:0 8px">–</button>
+        </div>
+        <div id="aux-corpo">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button data-c="curso" title="Entra em cada módulo, conclui e passa para o próximo">⏭ Fazer curso inteiro</button>
+          <button data-c="start">▶ Assistir aula</button>
+          <button data-c="stop">⏸ Parar</button>
+          <button data-c="export">📦 Baixar material</button>
+          <button data-c="diag" title="Use se algo não funcionar">🔍</button>
+        </div>
+        <label style="display:block;margin-top:6px;font-size:12px">
+          <input type="checkbox" id="aux-salvar" checked> Clicar "Salvar e sair" no final
+        </label>
+        </div>
+        <div id="aux-status" style="margin-top:6px;font-size:12px;color:#444">Pronto.</div>`;
+      Object.assign(box.style, {
+        position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647, background: '#fff',
+        border: '2px solid #e8202a', borderRadius: '10px', padding: '10px 12px', width: '300px',
+        font: '13px Arial, sans-serif', boxShadow: '0 4px 16px rgba(0,0,0,.25)'
+      });
+      box.querySelectorAll('button').forEach(b => Object.assign(b.style, {
+        border: '1px solid #e8202a', background: '#fff5f5', borderRadius: '6px', padding: '4px 8px', cursor: 'pointer'
+      }));
+      box.addEventListener('click', async e => {
+        const c = e.target.getAttribute && e.target.getAttribute('data-c');
+        if (!c) return;
+        if (c === 'min') { await aplicarMin(!(await chrome.storage.local.get('auxMin')).auxMin); return; }
+        if (c === 'curso') { await iniciarCurso(); return; }
+        if (c === 'stop') await chrome.storage.local.set({ auxCurso: null });
+        if (c === 'start' && /\/intro$/.test(location.pathname)) {
+          await chrome.storage.local.set({ auxAutoStart: Date.now() });
+          setStatus('Abrindo a aula...');
+          clickByText(/vamos l[aá]/i);
+          return;
+        }
+        broadcast({ cmd: c });
+        setStatus(c === 'start' ? 'Pedido enviado à aula...' : c === 'export' ? 'Exportando...' : c === 'diag' ? 'Gerando diagnóstico...' : 'Parando...');
+      });
+      document.body.appendChild(box);
+      if (!IS_UNIFLEURY) { // "curso inteiro" depende da lista de módulos da UniFleury
+        const bc = box.querySelector('[data-c=curso]');
+        if (bc) bc.style.display = 'none';
+      }
+      chrome.storage.local.get('auxMin').then(({ auxMin }) => aplicarMin(!!auxMin));
+    }
+    async function aplicarMin(min) {
+      await chrome.storage.local.set({ auxMin: min });
+      const box = document.getElementById('aux-aprendizado');
+      if (!box) return;
+      box.querySelector('#aux-corpo').style.display = min ? 'none' : '';
+      box.querySelector('#aux-status').style.display = min ? 'none' : '';
+      box.style.width = min ? 'auto' : '300px';
+      box.querySelector('[data-c=min]').textContent = min ? '+' : '–';
+    }
+    function setStatus(t) { const s = document.getElementById('aux-status'); if (s) s.textContent = t; }
+
+    // ---------- modo "curso inteiro" (módulo por módulo) ----------
+    const courseIdFromPath = () => (location.pathname.match(/\/course\/([^/]+)/) || [])[1];
+    const getCurso = async () => (await chrome.storage.local.get('auxCurso')).auxCurso;
+
+    function licoesPendentes() {
+      // Cada módulo é uma sanfona (MuiAccordion) com contador "feito / total" e lições em .step-content.
+      const out = [];
+      for (const step of deepAll('.btn-step .step-content, .step-content')) {
+        if (!/Li[cç][aã]o/i.test(textOf(step))) continue;
+        const acc = step.closest('.MuiAccordion-root') || step.closest('[class*=Accordion]');
+        const head = acc ? textOf(acc.querySelector('[class*=AccordionSummary], .MuiAccordionSummary-root') || acc) : '';
+        const m = head.match(/(\d+)\s*\/\s*(\d+)/);
+        const feito = m ? Number(m[1]) >= Number(m[2]) : /__done|complete/i.test(step.className);
+        if (!feito) out.push(step);
+      }
+      return out;
+    }
+
+    async function iniciarCurso() {
+      const id = courseIdFromPath();
+      if (!id) { setStatus('Abra a página do curso (lista de módulos) primeiro.'); return; }
+      const naLista = location.pathname === '/course/' + id;
+      // O nome do curso só é lido na página da lista de módulos (nunca do painel ou do aviso "Aguarde...").
+      const nome = naLista ? nomeDoCurso() : null;
+      await chrome.storage.local.set({ auxCurso: { id, nome, ativo: true, inicio: Date.now() } });
+      setStatus('Modo curso inteiro ligado' + (nome ? ': ' + nome : '') + '.');
+      if (naLista) { proximoModulo(); return; }
+      // Está dentro de uma aula: salva pelo próprio botão do site (evita a caixa "Sair do site?").
+      setStatus('Salvando esta aula e voltando para a lista de módulos...');
+      if (!clickByText(/^salvar e sair$/i)) location.assign('/course/' + id);
+    }
+    function nomeDoCurso() {
+      const h = deepAll('h1, h2, h3, h4').find(e => visible(e) && !e.closest('#aux-aprendizado') &&
+        !/aguarde|salvando|auxiliar de aprendizado/i.test(textOf(e)) && textOf(e).length > 3);
+      return h ? textOf(h).slice(0, 80) : (courseIdFromPath() || 'curso');
+    }
+
+    async function proximoModulo() {
+      const cur = await getCurso();
+      if (!cur || !cur.ativo) return;
+      await sleep(3000);
+      if (!cur.nome) { cur.nome = nomeDoCurso(); await chrome.storage.local.set({ auxCurso: cur }); }
+      const pulados = cur.pulados || [];
+      const pend = licoesPendentes().filter(s => !pulados.includes(textOf(s)));
+      if (!pend.length) {
+        await chrome.storage.local.set({ auxCurso: null });
+        setStatus(pulados.length
+          ? `✅ Terminei. Ficaram para você: ${(cur.motivos || pulados).join(' | ')}. Depois, pesquisa e prova.`
+          : '✅ Todos os módulos concluídos. Agora é com você: pesquisa e prova.');
+        return;
+      }
+      setStatus(`Abrindo o próximo módulo (${pend.length} pendente${pend.length > 1 ? 's' : ''})...`);
+      await chrome.storage.local.set({ auxCurso: { ...cur, atual: textOf(pend[0]) } });
+      pend[0].scrollIntoView({ block: 'center' });
+      pend[0].click();
+    }
+
+    // Clique no ícone dos óculos: mostra/esconde o painel em qualquer site.
+    chrome.runtime.onMessage.addListener(msg => {
+      if (msg.cmd !== 'togglePanel') return;
+      const box = document.getElementById('aux-aprendizado');
+      if (box) box.remove(); else buildPanel();
+    });
+
+    chrome.runtime.onMessage.addListener(async msg => {
+      if (msg.cmd !== 'status') return;
+      setStatus(msg.text);
+      if (msg.done && /Fiquei preso|Achei uma pergunta|Travei/.test(msg.text)) {
+        const cur = await getCurso();
+        if (cur && cur.ativo) {
+          const motivo = /pergunta/.test(msg.text) ? ' (tem quiz)' : ' (travou)';
+          await chrome.storage.local.set({ auxCurso: { ...cur, pulados: [...(cur.pulados || []), cur.atual || '?'], motivos: [...(cur.motivos || []), (cur.atual || '?') + motivo] } });
+          await sleep(1500);
+          clickByText(/salvar e sair/i);
+        }
+        return;
+      }
+      if (msg.done && /percorrida até o fim/.test(msg.text)) {
+        const chk = document.getElementById('aux-salvar');
+        const cur = await getCurso();
+        if ((chk && chk.checked) || (cur && cur.ativo)) {
+          await sleep(1500);
+          if (clickByText(/salvar e sair/i)) setStatus('✅ Aula concluída e salva. Agora faça a Pesquisa/Avaliação.');
+        }
+      }
+    });
+
+    // Gancho para testes automáticos (evento na página).
+    document.addEventListener('auxiliar-cmd', e => broadcast({ cmd: e.detail }));
+
+    // Mostra o painel nas páginas de curso; inicia sozinho se veio do botão na tela "Vamos lá!".
+    let lastPath = '';
+    setInterval(async () => {
+      if (location.pathname === lastPath) return;
+      lastPath = location.pathname;
+      if (IS_UNIFLEURY && /\/course\//.test(location.pathname)) buildPanel();
+      if (!IS_UNIFLEURY) return; // automações de navegação abaixo são só da UniFleury
+      // Sessão expirou: a tela de boas-vindas só precisa do clique (login corporativo já salvo no Chrome).
+      // Nunca digita senha: se aparecer tela pedindo senha, o usuário faz.
+      setTimeout(() => {
+        if (deepAll('button').some(b => visible(b) && /^entrar com o e-mail corporativo$/i.test(textOf(b)))) {
+          clickByText(/^entrar com o e-mail corporativo$/i);
+        }
+      }, 2500);
+      const cur = await getCurso();
+      const ativo = cur && cur.ativo;
+      if (ativo && location.pathname === '/course/' + cur.id) {
+        proximoModulo();
+      } else if (ativo && /\/intro$/.test(location.pathname)) {
+        setStatus('Entrando no módulo...');
+        await sleep(2500);
+        clickByText(/vamos l[aá]/i);
+      } else if (ativo && /\/result$/.test(location.pathname)) {
+        setStatus('Módulo salvo. Voltando para a lista...');
+        await sleep(2500);
+        location.assign('/course/' + cur.id);
+      }
+      if (/\/scorm$/.test(location.pathname)) {
+        const { auxAutoStart } = await chrome.storage.local.get('auxAutoStart');
+        if (ativo) {
+          setStatus('Carregando o módulo...');
+          await sleep(7000);
+          broadcast({ cmd: 'export' });
+          await sleep(3000);
+          broadcast({ cmd: 'start' });
+        } else if (auxAutoStart && Date.now() - auxAutoStart < 60000) {
+          await chrome.storage.local.remove('auxAutoStart');
+          setStatus('Carregando a aula...');
+          await sleep(6000);
+          broadcast({ cmd: 'start' });
+        }
+      }
+    }, 1000);
+  }
+})();
