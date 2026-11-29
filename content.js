@@ -1002,11 +1002,19 @@
     // Mostra o painel nas páginas de curso; inicia sozinho se veio do botão na tela "Vamos lá!".
     let lastPath = '';
     setInterval(async () => {
-      if (location.pathname === lastPath) return;
-      lastPath = location.pathname;
+      // A Uninter troca de tela só pela parte depois do "#": conta o endereço inteiro.
+      const rota = location.pathname + location.hash;
+      if (rota === lastPath) return;
+      lastPath = rota;
       if (IS_UNIFLEURY && /\/course\//.test(location.pathname)) buildPanel();
+      const ehUninter = /(^|\.)uninter\.com$/.test(location.hostname);
+      if (ehUninter && /roteiro/i.test(rota)) {
+        buildPanel();
+        setStatus('👓 Abra a aula: clique no nome dela e depois em "Aula N - … / Rota de aprendizagem". O resumo começa sozinho na aula.');
+        return;
+      }
       // Uninter: ao abrir a aula (Rota de aprendizagem), resume sozinho e cria o Google Docs.
-      if (/(^|\.)uninter\.com$/.test(location.hostname) && /\/ava\/web\/roa\//.test(location.pathname)) {
+      if (ehUninter && /\/roa\b|\broa\//i.test(rota)) {
         buildPanel();
         setStatus('👓 Aula aberta. Em alguns segundos começo a ler e resumir...');
         await sleep(6000);
