@@ -36,7 +36,12 @@
     return out;
   }
   const textOf = el => (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-  const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  // Visível = tem tamanho e não está fora da tela para os lados (slides de carrossel escondidos ficam em x negativo).
+  const visible = el => { const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.right > 0 && r.left < (window.innerWidth || 99999); };
+  // Menu da aula (lateral/lições) — diferente do <nav> que o Rise usa nas setas de carrossel/processo.
+  const noMenu = el => !!el.closest('[class*=sidebar], [class*=lesson-nav], [class*=nav-sidebar], header') ||
+    (!!el.closest('nav') && !el.closest('[class*="block-"], [class*=carousel], [class*=process]'));
   const disabled = el => el.disabled || el.getAttribute('aria-disabled') === 'true' || /disabled/i.test(el.className || '');
 
   // =====================================================================
@@ -89,47 +94,130 @@
     // ---------- quiz da aula: responde com o gabarito que vem nos dados do curso ----------
     let gabarito = null; // [{q, certas:[texto], todas:[texto]}]
     const quizFeito = new Set();
-    const norm = s => String(s || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    // Os dados do Rise vêm com acentos em HTML (&eacute;): decodifica para comparar com o texto da tela.
+    const decod = s => { const t = document.createElement('textarea'); t.innerHTML = String(s || '').replace(/<[^>]+>/g, ' '); return t.value; };
+    const norm = s => decod(s).replace(/ /g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
     function coletarGabarito(o, out) {
       if (Array.isArray(o)) { o.forEach(i => coletarGabarito(i, out)); return; }
       if (!o || typeof o !== 'object') return;
-      if (Array.isArray(o.answers) && o.answers.some(a => a && typeof a.correct === 'boolean')) {
-        out.push({
+      if (Array.isArray(o.answers) && o.answers.length && o.answers.every(a => a && a.id != null || a && 'correct' in a)) {
+        // Rise: questão de UMA resposta guarda o gabarito em o.correct (id); várias respostas em o.corrects.
+        // (O "correct: true" dentro das alternativas pode estar desatualizado: só como último recurso.)
+        let ids = null;
+        if (typeof o.correct === 'string' && o.answers.some(a => a.id === o.correct)) ids = [o.correct];
+        else if (Array.isArray(o.corrects) && o.corrects.length) ids = o.corrects;
+        const certas = o.answers.filter(a => ids ? ids.includes(a.id) : a.correct === true);
+        if (certas.length) out.push({
           q: norm(o.title || o.question || o.prompt || o.text || ''),
-          certas: o.answers.filter(a => a.correct).map(a => norm(a.title || a.text || a.label)),
+          certas: certas.map(a => norm(a.title || a.text || a.label)),
           todas: o.answers.map(a => norm(a.title || a.text || a.label))
         });
       }
       Object.values(o).forEach(v => { if (v && typeof v === 'object') coletarGabarito(v, out); });
     }
+    // Quiz do Rise já entregue: aparece a tela de resultado (nota + "Faça novamente").
+    // (O Rise deixa a caixa de resultado montada o tempo todo; só a versão "--active" está de fato na tela.)
+    const quizTerminado = () => deepAll('[class*=quiz-results__content--active], [class*=quiz-results__footer--active]').some(visible);
+    const botaoTexto = re => deepAll('button, [role=button]').find(b => visible(b) && !disabled(b) &&
+      re.test(textOf(b).replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '')));
     async function responderQuiz() {
       if (!gabarito) {
         const data = await loadCourseJson();
         gabarito = [];
         if (data) coletarGabarito(data, gabarito);
       }
-      status('📝 Respondendo o quiz da aula com o gabarito do curso...');
-      for (let rodada = 0; rodada < 30 && running; rodada++) {
-        const pagina = norm(document.body.innerText);
-        const item = gabarito.find(g => g.q && pagina.includes(g.q.slice(0, 60)));
-        const opcoes = deepAll('label, [role=radio], [role=checkbox], [class*=choice], [class*=answer]')
-          .filter(el => visible(el) && textOf(el).length > 0 && textOf(el).length < 400);
-        if (!opcoes.length) return true;
-        let marcou = false;
-        for (const el of opcoes) {
-          const t = norm(textOf(el));
-          const certa = item ? item.certas.some(c => c && (t === c || t.includes(c) || c.includes(t))) : false;
-          if (certa) { el.click(); marcou = true; await sleep(300); }
+      status(`📝 Respondendo o quiz da aula com o gabarito do curso (${gabarito.length} perguntas no gabarito)...`);
+      let refeitas = 0;
+      let respondeu = false;
+      for (let rodada = 0; rodada < 60 && running; rodada++) {
+        // Já está na tela de resultado: decide refazer ou terminar (antes de olhar perguntas antigas).
+        if (quizTerminado()) {
+          const r = await resultadoQuiz(refeitas);
+          if (r === 'refez') { refeitas++; continue; }
+          return true;
         }
-        if (!marcou) { opcoes[0].click(); await sleep(300); } // sem gabarito: marca a 1ª (quiz de treino)
-        const enviar = deepAll('button').find(b => visible(b) && !disabled(b) &&
-          /^(enviar|submit|responder|verificar|confirmar)$/i.test(textOf(b)));
-        if (enviar) { enviar.click(); await sleep(1500); }
-        const prox = deepAll('button').find(b => visible(b) && !disabled(b) &&
-          /^(próxima|proxima|next|continuar|continue)$/i.test(textOf(b).replace(/[^\p{L}]+/gu, '')));
-        if (prox) { prox.click(); await sleep(1500); } else if (!enviar) return true;
+        // Pergunta atual: o cartão visível (o Rise deixa as outras fora da tela).
+        // Menor cartão visível que tem alternativas E o texto de uma pergunta do gabarito (prefere o "--active").
+        const acha = el => { const t = norm(el.innerText || el.textContent);
+          return gabarito.filter(g => g.q && t.includes(g.q.slice(0, 80))).sort((a, b) => b.q.length - a.q.length)[0]; };
+        const ativo = deepAll('[class*=quiz-card--active]').find(visible);
+        const cands = deepAll('[class*=quiz-card--active], [class*=quiz__card--active], [class*=quiz-card], [class*=quiz-item], [class*=knowledge-check], [class*=block-knowledge]')
+          .filter(c => visible(c) && c.querySelector('input, [role=radio], [role=checkbox], label') &&
+            (!ativo || ativo.contains(c) || c.contains(ativo)))
+          .sort((a, b) => textOf(a).length - textOf(b).length);
+        const cartao = cands.find(c => acha(c)) || cands.find(c => /--active/.test(c.className || '')) || cands[0] || document.body;
+        const item = acha(cartao);
+        let opcoes = [...cartao.querySelectorAll('label')].filter(el => visible(el) && textOf(el));
+        // Cartão ativo sem alternativas (tela de início/resultado): não mexe nas perguntas já respondidas.
+        if (!opcoes.length && !ativo && !quizTerminado()) opcoes = deepAll('label, [role=radio], [role=checkbox], [class*=choice]')
+          .filter(el => visible(el) && textOf(el).length > 0 && textOf(el).length < 400);
+        // Botões da pergunta ATUAL (as respondidas continuam na página com o próprio "Enviar").
+        const doCartao = re => {
+          const alvo = cartao !== document.body && (cartao.closest('[class*=quiz-card--active], [class*=quiz__card--active]') || cartao);
+          const b = alvo && [...alvo.querySelectorAll('button, [role=button]')].find(x => visible(x) && !disabled(x) &&
+            re.test(textOf(x).replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '')));
+          return b || (cartao === document.body ? botaoTexto(re) : null);
+        };
+        const enviar = () => doCartao(/^(enviar|submit|responder|verificar|confirmar)$/i);
+        const prox = () => doCartao(/^(próxima|proxima|próximo|proximo|next|continuar|continue|finalizar|ver resultado|concluir)$/i) ||
+          botaoTexto(/^(finalizar|ver resultado|concluir)$/i);
+        if (opcoes.length && enviar()) {
+          // Marca as certas: primeiro texto idêntico; se não achar, texto parecido.
+          const marcadas = [];
+          if (item) {
+            for (const c of item.certas) {
+              const el = opcoes.find(o => norm(textOf(o)) === c) ||
+                opcoes.find(o => { const t = norm(textOf(o)); return t.length > 3 && (t.includes(c) || c.includes(t)); });
+              if (el && !marcadas.includes(el)) marcadas.push(el);
+            }
+          }
+          if (!marcadas.length) marcadas.push(opcoes[0]); // sem gabarito: marca a 1ª (quiz de treino)
+          for (const el of marcadas) {
+            const inp = el.querySelector('input') || el;
+            if (!(inp.checked)) { el.click(); await sleep(300); }
+          }
+          const e = enviar();
+          if (e) { e.click(); respondeu = true; await sleep(1500); }
+          continue;
+        }
+        const p = prox();
+        if (p) { p.click(); await sleep(1500); continue; }
+        // Tela de início do teste ("INICIAR TESTE"). Nunca começa avaliação/pesquisa: só teste/quiz.
+        const iniciar = botaoTexto(/^(iniciar|começar|comecar|start|fazer|responder)\s+(o\s+)?(teste|quiz)$/i) ||
+          // Botão de início do quiz do Rise (depois de uma tentativa, ele vira "FAÇA NOVAMENTE").
+          deepAll('.quiz-start__start-button').find(b => visible(b) && !disabled(b));
+        if (iniciar && !ativo) { iniciar.click(); await sleep(1500); continue; }
+        // Resultado: passou -> fim; reprovou -> refaz (até 2 vezes). Lê só a área do resultado/quiz visível.
+        if (botaoRefazer()) {
+          const r = await resultadoQuiz(refeitas);
+          if (r === 'refez') { refeitas++; continue; }
+          return true;
+        }
+        if (!opcoes.length) return true;
+        await sleep(1000);
       }
       return true;
+    }
+    const RE_REFAZER = /^(faça novamente|faca novamente|tentar novamente|tente novamente|refazer|try again|retake)/i;
+    const botaoRefazer = () => {
+      const ativo = deepAll('[class*=quiz-results__footer--active], [class*=quiz-results__content--active]').find(visible);
+      if (ativo) return [...ativo.querySelectorAll('button, [role=button]')].find(b => visible(b) && RE_REFAZER.test(textOf(b))) || null;
+      if (deepAll('[class*=quiz-results]').length) return null; // Rise: resultado ainda não está na tela
+      return botaoTexto(RE_REFAZER);
+    };
+    async function resultadoQuiz(refeitas) {
+      // Passou -> 'ok'; reprovou -> clica "Faça novamente" (até 2 vezes) e devolve 'refez'.
+      const refazer = botaoRefazer();
+      if (!refazer) return 'ok';
+      let area = refazer; // sobe até a caixa que mostra a nota ("Sua pontuação: 100%", "APROVADO: 80%")
+      while (area.parentElement && !/\d+\s*%/.test(area.innerText || '')) area = area.parentElement;
+      const txt = norm(area.innerText || area.textContent);
+      const pct = (txt.match(/pontua[çc][ãa]o:?\s*(\d+)\s*%/) || [])[1];
+      const min = (txt.match(/aprovado:?\s*(\d+)\s*%/) || [])[1];
+      const reprovou = pct != null && min != null ? Number(pct) < Number(min) : /failed|reprovad/.test(txt);
+      if (reprovou && refeitas < 2) { status('📝 Refazendo o quiz...'); refazer.click(); await sleep(1500); return 'refez'; }
+      if (reprovou) status('⚠️ Quiz reprovado mesmo refazendo: confira esse módulo.');
+      return 'ok';
     }
 
     function botaoPlay(v) {
@@ -163,6 +251,12 @@
       // Prefere o botão ▶ do próprio player (o site conta a lição); v.play() só como reserva.
       await darPlay(v);
       keepRate();
+      // Espera o vídeo dizer a duração (até 10 s). Se não carregar nem andar, não fica 10 min parado nele.
+      for (let i = 0; i < 20 && !(isFinite(v.duration) && v.duration > 0) && running; i++) await sleep(500);
+      if (!(isFinite(v.duration) && v.duration > 0)) {
+        const t0 = v.currentTime; await sleep(3000);
+        if (v.currentTime <= t0) { status('Vídeo não carregou; seguindo em frente...'); return; }
+      }
       const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 600;
       status(`Tocando vídeo (${Math.round(dur)} s) em 2x, no mudo...`);
       await new Promise(res => {
@@ -234,8 +328,7 @@
           !/(lesson|lição|licao|nav-|sidebar|search|skip)/.test(t);
       };
       for (let rodada = 0; rodada < 40 && running; rodada++) {
-        const btn = deepAll('button, [role=button], a').find(b => visible(b) && !disabled(b) && isNext(b) &&
-          !b.closest('nav, [class*=sidebar], [class*=lesson-nav]'));
+        const btn = deepAll('button, [role=button], a').find(b => visible(b) && !disabled(b) && isNext(b) && !noMenu(b));
         if (!btn) return;
         btn.scrollIntoView({ block: 'center' });
         btn.click();
@@ -304,7 +397,7 @@
         await clickArrows();
         const temEnviar = deepAll('button').some(b => visible(b) && !disabled(b) &&
           /^(enviar|submit|responder|verificar|confirmar)$/i.test(textOf(b)));
-        if (findQuiz() && (temEnviar || !quizFeito.has(location.hash))) {
+        if (findQuiz() && !(quizFeito.has(location.hash) && quizTerminado()) && (temEnviar || !quizFeito.has(location.hash))) {
           // Quiz de treino dentro da aula: responde pelo gabarito do próprio curso (autorizado pelo usuário).
           quizFeito.add(location.hash);
           await responderQuiz();
