@@ -53,6 +53,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .then(() => chrome.tabs.create({ url: 'https://docs.google.com/document/create', active: true }));
     return;
   }
+  if (msg.cmd === 'abrirAba') { // Uninter: abre a aula numa aba nova (o site não consegue sem clique da pessoa)
+    chrome.tabs.create({ url: msg.url, active: true });
+    return;
+  }
+  if (msg.cmd === 'uninterIniciar') { // lembra qual aba é o Roteiro
+    chrome.storage.local.set({ auxUninter: { ativo: true, feitas: [], falhas: [], esperando: 0, atual: null,
+      roteiroTab: tabId, roteiroUrl: msg.url } });
+    return;
+  }
+  if (msg.cmd === 'aulaPronta') { // a aula terminou de resumir: marca e fecha a aba da aula
+    chrome.storage.local.get('auxUninter').then(({ auxUninter: u }) => {
+      if (!u || !u.ativo || u.atual == null) return;
+      if (!u.feitas.includes(u.atual)) u.feitas.push(u.atual);
+      u.esperando = 0;
+      chrome.storage.local.set({ auxUninter: u });
+      setTimeout(() => {
+        if (tabId !== u.roteiroTab) chrome.tabs.remove(tabId).catch(() => {});
+        else chrome.tabs.update(tabId, { url: u.roteiroUrl }).catch(() => {});
+      }, 4000);
+    });
+    return;
+  }
   if (msg.cmd === 'broadcast') {
     // Do painel para todos os quadros da aba (o quadro da aula decide se age).
     chrome.tabs.sendMessage(tabId, msg.payload);

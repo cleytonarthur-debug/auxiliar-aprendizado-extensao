@@ -717,13 +717,17 @@
           const { auxResumidos = {}, auxTrava = 0 } = await chrome.storage.local.get(['auxResumidos', 'auxTrava']);
           if (Date.now() - auxTrava < 15000) return;               // outro quadro já começou
           if (!msg.force && auxResumidos[chave]) {
-            status('✅ Esta aula já foi resumida. Para refazer, clique em 📝 Resumo no Docs.', true); return;
+            status('✅ Esta aula já foi resumida. Para refazer, clique em 📝 Resumo no Docs.', true);
+            send({ cmd: 'aulaPronta' }); return;
           }
           await chrome.storage.local.set({ auxTrava: Date.now() });
           try { await resumirParaDocs(); }
-          catch (e) { status('⚠️ Erro ao resumir: ' + e.message + '. Clique em 🔍 e mande o arquivo para o Cleyton.', true); return; }
+          catch (e) { status('⚠️ Erro ao resumir: ' + e.message + '. Clique em 🔍 e mande o arquivo para o Cleyton.', true);
+            send({ cmd: 'aulaPronta' }); return; }
           auxResumidos[chave] = Date.now();
           await chrome.storage.local.set({ auxResumidos });
+          await sleep(6000); // dá tempo de o Google Docs abrir antes de fechar a aula
+          send({ cmd: 'aulaPronta' });
         })();
         return;
       }
@@ -808,6 +812,68 @@
 
   if (IS_TOP) {
     const broadcast = payload => send({ cmd: 'broadcast', payload });
+    var EH_UNINTER = /(^|\.)uninter\.com$/.test(location.hostname);
+
+    // ---------- Uninter: percorrer o Roteiro de Estudo, uma aula por vez ----------
+    if (EH_UNINTER) window.addEventListener('message', e => { // endereço de janela bloqueada (abrir-hook.js)
+      if (e.source === window && e.data && e.data.auxAbrir) send({ cmd: 'abrirAba', url: e.data.auxAbrir });
+    });
+    const maisInterno = els => els.filter(a => !els.some(b => b !== a && a.contains(b)));
+    function aulasDoRoteiro() {
+      // Cabeçalhos "AULA 1  Conceitos da Fisioterapia"
+      const vistos = new Map();
+      for (const el of maisInterno(deepAll('div, span, h1, h2, h3, h4, h5, a, button, li, p')
+        .filter(e => visible(e) && /^\s*AULA\s*\d+\b/.test(textOf(e)) && textOf(e).length < 150))) {
+        const n = +textOf(el).match(/AULA\s*(\d+)/)[1];
+        if (!vistos.has(n)) vistos.set(n, el);
+      }
+      return vistos;
+    }
+    function itemDaRota(n) {
+      const re = new RegExp('aula\\s*' + n + '\\b', 'i');
+      const caixas = maisInterno(deepAll('div, li, a, tr, button').filter(e => visible(e) &&
+        /rota de aprendizagem/i.test(textOf(e)) && re.test(textOf(e)) && textOf(e).length < 300));
+      if (!caixas.length) return null;
+      const cx = caixas[0];
+      const titulo = maisInterno([...cx.querySelectorAll('*')].filter(e => visible(e) && re.test(textOf(e))))[0];
+      return { caixa: cx, alvo: titulo || cx };
+    }
+    async function abrirAulaDoRoteiro(n, cab) {
+      if (!itemDaRota(n)) { cab.click(); await sleep(1500); }
+      const it = itemDaRota(n);
+      if (!it) return false;
+      const a = it.alvo.closest('a[href]') || it.caixa.querySelector('a[href]');
+      if (a && /^https?:/.test(a.href) && !/#$/.test(a.href)) send({ cmd: 'abrirAba', url: a.href });
+      else { it.alvo.click(); }
+      return true;
+    }
+    let roteiroOcupado = false;
+    async function passoRoteiro() {
+      if (roteiroOcupado) return;
+      roteiroOcupado = true;
+      try {
+        const { auxUninter: u } = await chrome.storage.local.get('auxUninter');
+        if (!u || !u.ativo) return;
+        if (u.esperando) {
+          if (Date.now() - u.esperando < 15 * 60 * 1000) { setStatus(`📚 Resumindo a aula ${u.atual} (na outra aba)... Feitas: ${u.feitas.length}`); return; }
+          u.falhas.push(u.atual); u.feitas.push(u.atual); u.esperando = 0; // demorou demais: pula
+        }
+        const aulas = aulasDoRoteiro();
+        const n = [...aulas.keys()].sort((a, b) => a - b).find(x => !u.feitas.includes(x));
+        if (n == null) {
+          await chrome.storage.local.set({ auxUninter: null });
+          setStatus(`✅ Pronto! ${u.feitas.length - u.falhas.length} aula(s) resumidas no Google Docs.` +
+            (u.falhas.length ? ` Não consegui: aula ${u.falhas.join(', ')}.` : ''));
+          return;
+        }
+        setStatus(`📚 Abrindo a aula ${n}...`);
+        u.atual = n;
+        if (await abrirAulaDoRoteiro(n, aulas.get(n))) u.esperando = Date.now();
+        else { u.falhas.push(n); u.feitas.push(n); }
+        await chrome.storage.local.set({ auxUninter: u });
+      } finally { roteiroOcupado = false; }
+    }
+    if (EH_UNINTER) setInterval(() => { if (/roteiro/i.test(location.hash)) passoRoteiro(); }, 4000);
 
     function clickByText(re) {
       let el = deepAll('button, a, [role=button]').find(b => visible(b) && re.test(textOf(b)));
@@ -862,8 +928,11 @@
           return;
         }
         if (c === 'min') { await aplicarMin(!(await chrome.storage.local.get('auxMin')).auxMin); return; }
-        if (c === 'curso') { await iniciarCurso(); return; }
-        if (c === 'stop') await chrome.storage.local.set({ auxCurso: null });
+        if (c === 'curso') {
+          if (EH_UNINTER) { prepararIA(); send({ cmd: 'uninterIniciar', url: location.href }); setStatus('📚 Começando pelas aulas do Roteiro...'); return; }
+          await iniciarCurso(); return;
+        }
+        if (c === 'stop') await chrome.storage.local.set({ auxCurso: null, auxUninter: null });
         if (c === 'start' && /\/intro$/.test(location.pathname)) {
           await chrome.storage.local.set({ auxAutoStart: Date.now() });
           setStatus('Abrindo a aula...');
@@ -876,10 +945,11 @@
           c === 'resumir' ? 'Lendo as páginas para resumir...' : 'Parando...');
       });
       document.body.appendChild(box);
-      if (!IS_UNIFLEURY) { // "curso inteiro" depende da lista de módulos da UniFleury
-        const bc = box.querySelector('[data-c=curso]');
-        if (bc) bc.style.display = 'none';
-      }
+      const bc = box.querySelector('[data-c=curso]');
+      if (EH_UNINTER && /roteiro/i.test(location.hash + location.pathname)) {
+        bc.textContent = '📚 Resumir todas as aulas';
+        bc.title = 'Abre cada aula do Roteiro, resume no Google Docs e passa para a próxima';
+      } else if (!IS_UNIFLEURY && bc) bc.style.display = 'none'; // "curso inteiro" é da UniFleury
       chrome.storage.local.get('auxMin').then(({ auxMin }) => aplicarMin(!!auxMin));
     }
     async function aplicarMin(min) {
@@ -1014,7 +1084,9 @@
         return;
       }
       // Uninter: ao abrir a aula (Rota de aprendizagem), resume sozinho e cria o Google Docs.
-      if (ehUninter && /\/roa\b|\broa\//i.test(rota)) {
+      const { auxUninter: fila } = ehUninter ? await chrome.storage.local.get('auxUninter') : {};
+      const veioDaFila = fila && fila.ativo && fila.esperando && Date.now() - fila.esperando < 5 * 60 * 1000;
+      if (ehUninter && (/\/roa\b|\broa\//i.test(rota) || veioDaFila)) {
         buildPanel();
         setStatus('👓 Aula aberta. Em alguns segundos começo a ler e resumir...');
         await sleep(6000);
