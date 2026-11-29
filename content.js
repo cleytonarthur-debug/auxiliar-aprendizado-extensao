@@ -273,7 +273,9 @@
       await new Promise(res => {
         // Folga para 1x: o player do Rise novo às vezes volta a velocidade para 1x sozinho.
         const t = setTimeout(() => { clearInterval(chk); res(); }, (dur + 45) * 1000);
-        v.addEventListener('ended', () => { clearTimeout(t); clearInterval(chk); res(); }, { once: true });
+        v.addEventListener('ended', () => { terminados.add(v); clearTimeout(t); clearInterval(chk); res(); }, { once: true });
+        // O player do Rise volta o vídeo para o início quando acaba: guarda que ele chegou ao fim.
+        v.addEventListener('timeupdate', () => { if (isFinite(v.duration) && v.currentTime >= v.duration - 2) terminados.add(v); });
         let tique = 0;
         const chk = setInterval(() => {
           if (!running) { clearInterval(chk); clearTimeout(t); res(); return; }
@@ -285,7 +287,7 @@
       });
       v.removeEventListener('ratechange', keepRate);
       // Confere se chegou ao fim; se não, libera para tentar de novo (até 2 vezes por vídeo).
-      const fim = v.ended || (isFinite(v.duration) && v.currentTime >= v.duration - 2);
+      const fim = terminados.has(v) || v.ended || (isFinite(v.duration) && v.currentTime >= v.duration - 2);
       const s = srcOf(v);
       if (!fim && running) {
         tentativas[s] = (tentativas[s] || 0) + 1;
@@ -297,6 +299,7 @@
       }
     }
     const tentativas = {};
+    const terminados = new WeakSet(); // vídeos que já chegaram ao fim (não tocar de novo)
 
     async function playPendingVideos() {
       // Só vídeos que aparecem na tela (o Rise pode ter cópias escondidas).
@@ -304,7 +307,7 @@
       const visiveis = lista.filter(visible);
       for (const v of (visiveis.length ? visiveis : lista)) {
         if (!running) return;
-        if (doneVideos.has(v) || v.ended) continue;
+        if (doneVideos.has(v) || v.ended || terminados.has(v)) continue;
         const durKey = location.hash + '|' + Math.round(v.duration || 0);
         if ((srcOf(v) && doneSrc.has(srcOf(v))) || (v.duration && doneSrc.has(durKey))) {
           doneVideos.add(v); v.muted = true; v.loop = false; continue;
@@ -377,9 +380,23 @@
     function linksDoMenu() {
       return deepAll('a[href*="#/lessons/"]').filter(a => a.closest('[class*=sidebar], nav, [class*=outline], [class*=menu]'));
     }
+    let ordemLicoes = null; // ids das lições na ordem (sem os títulos de seção), lidos do curso
+    async function carregarOrdem() {
+      if (ordemLicoes) return;
+      try {
+        const j = await loadCourseJson();
+        const ls = j && j.course && Array.isArray(j.course.lessons) ? j.course.lessons : null;
+        if (ls) ordemLicoes = ls.filter(l => l && l.id && l.type !== 'section').map(l => String(l.id));
+      } catch (e) { /* sem dados: usa o menu */ }
+    }
     function lessonPosition() {
       // 1º: pelo endereço (#/lessons/<id>) comparado com o menu lateral: sempre certo.
       const id = (location.hash.match(/#\/lessons\/([^/?#]+)/) || [])[1];
+      // 0º: ordem completa das lições pelos dados do curso (o menu esconde lições trancadas/seções fechadas).
+      if (id && ordemLicoes && ordemLicoes.includes(id)) {
+        const i = ordemLicoes.indexOf(id);
+        return { atual: i + 1, total: ordemLicoes.length, ids: ordemLicoes, doCurso: true };
+      }
       if (id) {
         const ids = [...new Set(linksDoMenu().map(a => (a.getAttribute('href').match(/#\/lessons\/([^/?#]+)/) || [])[1]).filter(Boolean))];
         const i = ids.indexOf(id);
@@ -395,6 +412,13 @@
     // Lições do menu lateral do Rise que ainda não têm o "✓" (classe --complete).
     const revisitas = {};
     function licoesIncompletas() {
+      // 1º: um círculo de progresso por lição no menu, na mesma ordem dos dados do curso
+      // (funciona também com seções e lições sem link). aria-label = "Completed" ou "55% Completed".
+      const circ = deepAll('svg[class*=progress-circle--sidebar], [class*=progress-circle--sidebar]')
+        .filter((e, i, arr) => arr.indexOf(e) === i && e.tagName.toLowerCase() === 'svg');
+      if (ordemLicoes && circ.length === ordemLicoes.length) {
+        return ordemLicoes.filter((id, i) => !/^(completed|concluíd|100\s*%)/i.test((circ[i].getAttribute('aria-label') || '').trim()));
+      }
       const ids = [];
       for (const a of deepAll('a[href*="#/lessons/"]')) {
         const item = a.closest('[class*=outline-item]');
@@ -411,6 +435,7 @@
       if (running) return;
       running = true;
       status('Começando a aula...');
+      await carregarOrdem();
       let parado = 0;
       let ultimaLicao = '', voltasNaLicao = 0;
       while (running) {
@@ -459,7 +484,7 @@
           for (const el of scrollers()) el.scrollTop = el.scrollHeight;
           document.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
           for (const v of deepAll('video').filter(visible)) {
-            if (!(v.ended || v.currentTime >= v.duration - 2)) { doneVideos.delete(v); doneSrc.delete(srcOf(v)); }
+            if (!(terminados.has(v) || v.ended || v.currentTime >= v.duration - 2)) { doneVideos.delete(v); doneSrc.delete(srcOf(v)); }
           }
           await sleep(1500);
           continue;
@@ -489,7 +514,7 @@
           // Mais uma chance: toca de novo, pelo botão do player, vídeos que não chegaram ao fim.
           status('Conferindo vídeos que não terminaram...');
           for (const v of deepAll('video').filter(visible)) {
-            if (!(v.ended || v.currentTime >= v.duration - 2)) { doneVideos.delete(v); await playVideo(v); }
+            if (!(terminados.has(v) || v.ended || v.currentTime >= v.duration - 2)) { doneVideos.delete(v); await playVideo(v); }
           }
           for (const el of scrollers()) el.scrollTop = el.scrollHeight;
           await sleep(1500);
