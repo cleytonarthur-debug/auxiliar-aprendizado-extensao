@@ -39,6 +39,10 @@
   // Visível = tem tamanho e não está fora da tela para os lados (slides de carrossel escondidos ficam em x negativo).
   const visible = el => { const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && r.right > 0 && r.left < (window.innerWidth || 99999); };
+  // Nunca clica em link que leva para fora da aula (ex.: Point/SharePoint abria abas sozinho).
+  const linkExterno = el => { const a = el.closest && el.closest('a[href]'); if (!a) return false;
+    const h = a.getAttribute('href') || ''; if (/^(#|javascript:)/i.test(h)) return false;
+    try { return a.target === '_blank' || new URL(h, location.href).origin !== location.origin; } catch (e) { return true; } };
   // Menu da aula (lateral/lições) — diferente do <nav> que o Rise usa nas setas de carrossel/processo.
   const noMenu = el => !!el.closest('[class*=sidebar], [class*=lesson-nav], [class*=nav-sidebar], header') ||
     (!!el.closest('nav') && !el.closest('[class*="block-"], [class*=carousel], [class*=process]'));
@@ -270,9 +274,12 @@
         // Folga para 1x: o player do Rise novo às vezes volta a velocidade para 1x sozinho.
         const t = setTimeout(() => { clearInterval(chk); res(); }, (dur + 45) * 1000);
         v.addEventListener('ended', () => { clearTimeout(t); clearInterval(chk); res(); }, { once: true });
+        let tique = 0;
         const chk = setInterval(() => {
           if (!running) { clearInterval(chk); clearTimeout(t); res(); return; }
           v.muted = true; keepRate();
+          // Notícia a cada 15 s (o painel mostra que está vivo): "vídeo 40 de 255 s".
+          if (++tique % 15 === 0) status(`Tocando vídeo em 2x: ${Math.round(v.currentTime)} de ${Math.round(dur)} s...`);
           if (v.paused && !v.ended) darPlay(v); // o player pausa ao rolar: retoma
         }, 1000);
       });
@@ -313,7 +320,7 @@
         ...deepAll('[aria-expanded="false"]'),
         ...deepAll('[role=tab]'),
         ...deepAll('[class*=flashcard], [class*=flip-card]')
-      ].filter(el => visible(el) && !clicked.has(el) &&
+      ].filter(el => visible(el) && !clicked.has(el) && !linkExterno(el) &&
         !el.closest('nav, header, [class*=sidebar], [class*=menu], [class*=nav-], [class*=search]') &&
         !/(^|\s)nav-/.test(el.className || ''));
       for (const el of items) {
@@ -335,7 +342,7 @@
           !/(lesson|lição|licao|nav-|sidebar|search|skip)/.test(t);
       };
       for (let rodada = 0; rodada < 40 && running; rodada++) {
-        const btn = deepAll('button, [role=button], a').find(b => visible(b) && !disabled(b) && isNext(b) && !noMenu(b));
+        const btn = deepAll('button, [role=button], a').find(b => visible(b) && !disabled(b) && isNext(b) && !noMenu(b) && !linkExterno(b));
         if (!btn) return;
         btn.scrollIntoView({ block: 'center' });
         btn.click();
@@ -345,7 +352,7 @@
     }
 
     function findContinue() {
-      return deepAll('button, a, [role=button]').find(b => visible(b) && !disabled(b) &&
+      return deepAll('button, a, [role=button]').find(b => visible(b) && !disabled(b) && !linkExterno(b) &&
         /^(continue|continuar|iniciar|start|começar|comecar|retomar|resume)( (o )?(curso|course|aula|lição|licao))?$/i.test(textOf(b).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')));
     }
     function findNextLesson() {
@@ -1188,7 +1195,7 @@
       box.id = 'aux-aprendizado';
       box.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;margin-bottom:6px">
-          <span>👓 Auxiliar de aprendizado</span>
+          <span>👓 Auxiliar de aprendizado <span id="aux-luz" title="Verde = trabalhando; laranja = sem novidade há tempo; cinza = parado">⚪</span></span>
           <button data-c="min" title="Minimizar / abrir" style="padding:0 8px">–</button>
         </div>
         <div id="aux-corpo">
@@ -1205,6 +1212,7 @@
         </label>
         </div>
         <div id="aux-status" style="margin-top:6px;font-size:12px;color:#444">Pronto.</div>
+        <div id="aux-vivo" style="margin-top:4px;font-size:11px;font-weight:700;color:#666"></div>
         <div id="aux-ia" style="margin-top:4px;font-size:11px;color:#666"></div>`;
       Object.assign(box.style, {
         position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647, background: '#fff',
@@ -1257,7 +1265,23 @@
       box.style.width = min ? 'auto' : '300px';
       box.querySelector('[data-c=min]').textContent = min ? '+' : '–';
     }
-    function setStatus(t) { const s = document.getElementById('aux-status'); if (s) s.textContent = t; }
+    let ultimaAcao = 0, ultimoTexto = 'Pronto.';
+    function setStatus(t) {
+      ultimaAcao = Date.now(); ultimoTexto = t;
+      const s = document.getElementById('aux-status'); if (s) s.textContent = t;
+      luz();
+    }
+    // Luz de "está rodando?": verde = recebeu notícia há pouco; laranja = muito tempo sem notícia; cinza = terminou/parou.
+    function luz() {
+      const l = document.getElementById('aux-luz'), v = document.getElementById('aux-vivo');
+      if (!l || !v) return;
+      const parado = /^(pronto\.|✅|⚠️|⏸|⏭|📦 material salvo)/i.test(ultimoTexto.trim()) || !ultimaAcao;
+      const seg = Math.round((Date.now() - ultimaAcao) / 1000);
+      if (parado) { l.textContent = '⚪'; v.textContent = ultimaAcao ? '⚪ PARADO (terminou ou foi parado)' : ''; v.style.color = '#666'; }
+      else if (seg < 90) { l.textContent = '🟢'; v.textContent = `🟢 RODANDO — última ação há ${seg} s`; v.style.color = '#1a7f37'; }
+      else { l.textContent = '🟠'; v.textContent = `🟠 Sem novidade há ${Math.round(seg / 60)} min — pode ter travado. Clique ⏸ e depois ⏭ de novo.`; v.style.color = '#b35900'; }
+    }
+    setInterval(luz, 1000);
     async function prepararIA() {
       // Precisa rodar logo após o clique (o Chrome só baixa o modelo com "gesto" da pessoa). Baixa uma vez só.
       try {
@@ -1316,9 +1340,24 @@
       const cur = await getCurso();
       if (!cur || !cur.ativo) return;
       await sleep(3000);
+      // Espera a lista de módulos aparecer (até 15 s): sem isso, a página ainda vazia parecia "tudo concluído".
+      for (let i = 0; i < 15 && !deepAll('.step-content').length; i++) await sleep(1000);
+      await sleep(1500);
       if (!cur.nome) { cur.nome = nomeDoCurso(); await chrome.storage.local.set({ auxCurso: cur }); }
       const pulados = cur.pulados || [];
-      const pend = licoesPendentes().filter(s => !pulados.includes(textOf(s)));
+      let pend = licoesPendentes().filter(s => !pulados.includes(textOf(s)));
+      // Módulo que já tentamos 2 vezes e continua pendente: deixa para o usuário (evita ficar rodando em círculo).
+      const vezes = cur.vezes || {};
+      const travado = pend.find(s => (vezes[textOf(s)] || 0) >= 2);
+      if (travado) {
+        const nomeMod = textOf(travado);
+        await chrome.storage.local.set({ auxCurso: { ...cur, pulados: [...pulados, nomeMod], motivos: [...(cur.motivos || []), nomeMod + ' (rodou 2 vezes e não completou)'] } });
+        return proximoModulo();
+      }
+      if (!pend.length && /\b0\s*\/\s*[1-9]/.test(textOf(document.body)) && !(cur.motivos || []).length) {
+        await sleep(4000); // contador ainda "0 / 1": confere de novo antes de dizer que acabou
+        pend = licoesPendentes().filter(s => !pulados.includes(textOf(s)));
+      }
       if (!pend.length) {
         await chrome.storage.local.set({ auxCurso: null });
         setStatus(pulados.length
@@ -1327,7 +1366,9 @@
         return;
       }
       setStatus(`Abrindo o próximo módulo (${pend.length} pendente${pend.length > 1 ? 's' : ''})...`);
-      await chrome.storage.local.set({ auxCurso: { ...cur, atual: textOf(pend[0]) } });
+      const vz = { ...(cur.vezes || {}) };
+      vz[textOf(pend[0])] = (vz[textOf(pend[0])] || 0) + 1;
+      await chrome.storage.local.set({ auxCurso: { ...cur, atual: textOf(pend[0]), vezes: vz } });
       pend[0].scrollIntoView({ block: 'center' });
       pend[0].click();
     }
