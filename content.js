@@ -555,6 +555,17 @@
       return { links, vids };
     }
 
+    async function iaDoChrome() {
+      const r = { summarizer: 'não existe', languageModel: 'não existe' };
+      try { if (typeof Summarizer !== 'undefined') r.summarizer = await Summarizer.availability({ outputLanguage: 'pt' }).catch(() => Summarizer.availability()); } catch (e) { r.summarizer = 'erro: ' + e.message; }
+      try { if (typeof LanguageModel !== 'undefined') r.languageModel = await LanguageModel.availability(); } catch (e) { r.languageModel = 'erro: ' + e.message; }
+      const v = [r.summarizer, r.languageModel].join(' ');
+      r.resumo = /available/.test(v) && !/unavailable/.test(v.replace(/downloadable|downloading/g, ''))
+        ? (/\bavailable\b/.test(v) ? '✅ disponível' : '⏳ precisa baixar o modelo (dá para usar)')
+        : (/downloadable|downloading/.test(v) ? '⏳ precisa baixar o modelo (dá para usar)' : '❌ indisponível neste PC');
+      return r;
+    }
+
     function diagnostico() {
       const info = {
         url: location.href,
@@ -573,8 +584,12 @@
         perguntas: findQuiz()
       };
       const nome = 'diagnostico-' + (location.hostname + location.pathname).replace(/[^a-z0-9]+/gi, '-').slice(0, 60) + '.json';
-      send({ cmd: 'download', course: 'diagnostico', files: [{ name: nome, content: JSON.stringify(info, null, 1), type: 'application/json' }] });
-      status('🔍 Diagnóstico salvo em Downloads/AuxiliarAprendizado/diagnostico.', true);
+      // IA embutida do Chrome (Gemini Nano): grátis e local. Testa se este PC consegue usar.
+      iaDoChrome().then(ia => {
+        info.iaDoChrome = ia;
+        send({ cmd: 'download', course: 'diagnostico', files: [{ name: nome, content: JSON.stringify(info, null, 1), type: 'application/json' }] });
+        if (IS_TOP) status(`🔍 Diagnóstico salvo. IA do Chrome neste PC: ${ia.resumo}`, true);
+      });
     }
 
     async function exportarPaginas() {

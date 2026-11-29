@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Auxiliar de aprendizado",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Percorre aulas online (vídeos no mudo em 2x, Continue, listas, quiz de treino) e baixa o material para resumir. Nunca faz a prova final, pesquisa ou avaliação.",
   "icons": {
     "16": "icons/icon16.png",
