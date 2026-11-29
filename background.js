@@ -47,6 +47,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabId = sender.tab && sender.tab.id;
   if (tabId == null) return;
 
+  if (msg.cmd === 'criarDoc') {
+    // Guarda o resumo e abre um Google Docs novo na conta logada no Chrome; o content script cola lá.
+    chrome.storage.local.set({ auxDocPendente: { titulo: msg.titulo, html: msg.html, texto: msg.texto, quando: Date.now() } })
+      .then(() => chrome.tabs.create({ url: 'https://docs.google.com/document/create', active: true }));
+    return;
+  }
   if (msg.cmd === 'broadcast') {
     // Do painel para todos os quadros da aba (o quadro da aula decide se age).
     chrome.tabs.sendMessage(tabId, msg.payload);

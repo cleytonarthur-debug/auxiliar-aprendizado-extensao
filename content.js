@@ -529,7 +529,16 @@
       return m ? { atual: +m[1], total: +m[3] } : null;
     }
     function textoVisivel() {
-      return (document.body.innerText || '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      // Só o conteúdo da aula: pega a área principal e tira menus, cabeçalho, rodapé e barras laterais.
+      const limpa = s => (s || '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+      const cands = deepAll('main, article, [role=main], #content, #conteudo, .content, .conteudo').filter(visible)
+        .filter(e => (e.innerText || '').length > 200);
+      const raiz = cands.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)
+        .find(e => (e.innerText || '').length > 0.3 * (document.body.innerText || '').length) || document.body;
+      const lixo = new Set();
+      raiz.querySelectorAll('nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo], [role=menu], [role=toolbar], button, #aux-aprendizado')
+        .forEach(e => (e.innerText || '').split('\n').forEach(l => { l = l.trim(); if (l) lixo.add(l); }));
+      return limpa((raiz.innerText || '').split('\n').filter(l => !lixo.has(l.trim())).join('\n'));
     }
     async function percorrerPaginas() {
       const paginas = [];
@@ -592,6 +601,85 @@
       });
     }
 
+    // ---------- RESUMO automático (sem custo): IA do Chrome se houver; senão resumo simples ----------
+    function pedacos(texto, tam = 3500) {
+      const out = []; let atual = '';
+      for (const par of texto.split(/\n+/)) {
+        if ((atual + '\n' + par).length > tam && atual) { out.push(atual); atual = par; } else atual += '\n' + par;
+      }
+      if (atual.trim()) out.push(atual);
+      return out;
+    }
+    const comLimite = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('tempo')), ms))]);
+    async function resumirComIA(texto) {
+      // Só usa a IA se ela JÁ estiver pronta neste PC ('available'). Baixar exige clique da pessoa (ver prepararIA).
+      const tentar = async () => {
+        if (typeof LanguageModel !== 'undefined' && (await LanguageModel.availability()) === 'available') {
+          const s = await LanguageModel.create({ initialPrompts: [{ role: 'system',
+            content: 'Você resume material de aula de faculdade em português do Brasil para a aluna estudar para a prova. Responda SEMPRE em português, em tópicos curtos com "- ", destacando definições, números, nomes e passos.' }] });
+          const partes = [];
+          for (const p of pedacos(texto)) partes.push(await s.prompt('Resuma em tópicos curtos, em português:\n\n' + p));
+          return { metodo: 'IA do Chrome (Gemini Nano)', md: partes.join('\n') };
+        }
+        if (typeof Summarizer !== 'undefined' && (await Summarizer.availability()) === 'available') {
+          const s = await Summarizer.create({ type: 'key-points', format: 'markdown', length: 'long',
+            sharedContext: 'Material de aula de faculdade em português do Brasil. Escreva o resumo em português.' });
+          const partes = [];
+          for (const p of pedacos(texto)) partes.push(await s.summarize(p));
+          return { metodo: 'IA do Chrome (Resumidor)', md: partes.join('\n') };
+        }
+        return null;
+      };
+      try { return await comLimite(tentar(), 5 * 60 * 1000); } catch (e) { return null; } // nunca trava: cai no resumo simples
+    }
+    function resumoSimples(texto) {
+      // Sem IA: pega títulos, definições, frases com números/regras e itens de lista. Bom para revisar.
+      const linhas = texto.split(/\n+/).map(l => l.replace(/\s+/g, ' ').trim()).filter(l => l.length > 2);
+      const vistos = new Set(); const out = [];
+      const ehTitulo = l => l.length < 70 && !/[.;:,]$/.test(l) && /^[A-ZÁÉÍÓÚÂÊÔÃÕÇ0-9]/.test(l) && l.split(' ').length <= 9;
+      const importante = /( é | são | significa| define| consiste| chamad| denomina|importante|fundamental|principal|deve |devem |objetivo|caracteriz|\d)/i;
+      for (const l of linhas) {
+        const k = l.toLowerCase(); if (vistos.has(k)) continue; vistos.add(k);
+        if (/^(página|aula|\d+\s*de\s*\d+|próxima|anterior|menu|imprimir)$/i.test(l)) continue;
+        if (ehTitulo(l)) out.push(`\n**${l}**`);
+        else for (const f of l.split(/(?<=[.!?])\s+/)) if (f.length > 25 && f.length < 320 && importante.test(f)) out.push('- ' + f);
+        if (out.length > 160) break;
+      }
+      // título sem nenhum tópico embaixo (menu solto) não entra
+      const final = out.filter((l, i) => !l.startsWith('\n**') || (out[i + 1] && out[i + 1].startsWith('- ')));
+      return { metodo: 'resumo automático simples (sem IA)', md: final.join('\n') };
+    }
+    const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    function mdParaHtml(md) {
+      const html = []; let lista = false;
+      for (const raw of md.split('\n')) {
+        const l = raw.trim();
+        const b = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+        if (/^[-*•]\s+/.test(l)) { if (!lista) { html.push('<ul>'); lista = true; } html.push('<li>' + b(l.replace(/^[-*•]\s+/, '')) + '</li>'); continue; }
+        if (lista) { html.push('</ul>'); lista = false; }
+        if (!l) continue;
+        if (/^#{1,3}\s/.test(l)) html.push('<h3>' + b(l.replace(/^#+\s/, '')) + '</h3>');
+        else if (/^\*\*.+\*\*$/.test(l)) html.push('<h3>' + b(l.replace(/\*\*/g, '')) + '</h3>');
+        else html.push('<p>' + b(l) + '</p>');
+      }
+      if (lista) html.push('</ul>');
+      return html.join('');
+    }
+    async function resumirParaDocs() {
+      const titulo = clean(document.title || location.hostname);
+      const paginas = await percorrerPaginas();
+      const texto = paginas.map(p => p.texto).join('\n\n');
+      status('📝 Resumindo...');
+      const r = (await resumirComIA(texto)) || resumoSimples(texto);
+      const cab = textoVisivel().split('\n').find(l => /aula\s*\d+/i.test(l)) || '';
+      const nome = (titulo + (cab ? ' – ' + cab : '')).slice(0, 120);
+      const html = `<h1>${esc(nome)}</h1><p><i>Resumo gerado por ${esc(r.metodo)} em ${new Date().toLocaleString('pt-BR')} · ${paginas.length} página(s) · Fonte: ${esc(location.href)}</i></p>` +
+        mdParaHtml(r.md) + `<h2>Material completo (para consulta)</h2>` +
+        paginas.map(p => `<h3>Página ${p.n}</h3>` + p.texto.split('\n').filter(Boolean).map(l => `<p>${esc(l)}</p>`).join('')).join('');
+      send({ cmd: 'criarDoc', titulo: nome, html, texto: r.md });
+      status(`📝 Resumo pronto (${r.metodo}). Abrindo o Google Docs...`, true);
+    }
+
     async function exportarPaginas() {
       const titulo = clean(document.title || location.hostname);
       const paginas = await percorrerPaginas();
@@ -613,8 +701,24 @@
         if (IS_TOP || (document.body && (document.body.innerText || '').length > 50)) diagnostico();
         return;
       }
-      if (msg.cmd === 'export' && !IS_UNIFLEURY && !isAulaFrame() && (pageCounter() || findPagerNext()) &&
-          (document.body.innerText || '').length > 200) { exportarPaginas(); return; }
+      const ehLeitor = !IS_UNIFLEURY && (pageCounter() || findPagerNext()) && (document.body.innerText || '').length > 200;
+      if (msg.cmd === 'resumir') { // 📝 Resumo no Google Docs
+        if (!(ehLeitor || (IS_TOP && !deepAll('iframe').some(f => f.getBoundingClientRect().width > 300)))) return;
+        (async () => {
+          const chave = (document.title + '|' + textoVisivel().slice(0, 300)).replace(/\s+/g, ' ');
+          const { auxResumidos = {}, auxTrava = 0 } = await chrome.storage.local.get(['auxResumidos', 'auxTrava']);
+          if (Date.now() - auxTrava < 15000) return;               // outro quadro já começou
+          if (!msg.force && auxResumidos[chave]) {
+            status('✅ Esta aula já foi resumida. Para refazer, clique em 📝 Resumo no Docs.', true); return;
+          }
+          await chrome.storage.local.set({ auxTrava: Date.now() });
+          await resumirParaDocs();
+          auxResumidos[chave] = Date.now();
+          await chrome.storage.local.set({ auxResumidos });
+        })();
+        return;
+      }
+      if (msg.cmd === 'export' && !isAulaFrame() && ehLeitor) { exportarPaginas(); return; }
       if (['start', 'stop', 'export'].includes(msg.cmd) && !isAulaFrame()) return;
       if (msg.cmd === 'start') assistir();
       else if (msg.cmd === 'stop') { running = false; status('⏸ Parado.', true); }
@@ -627,6 +731,72 @@
   // =====================================================================
   //  QUADRO PRINCIPAL: painel flutuante
   // =====================================================================
+  // =====================================================================
+  //  GOOGLE DOCS: cola o resumo pendente no documento novo (conta logada no Chrome)
+  // =====================================================================
+  if (IS_TOP && location.hostname === 'docs.google.com' && /\/document\/d\//.test(location.pathname)) {
+    (async () => {
+      const { auxDocPendente: d } = await chrome.storage.local.get('auxDocPendente');
+      if (!d || Date.now() - d.quando > 5 * 60 * 1000) return;
+      await chrome.storage.local.remove('auxDocPendente');
+      const aviso = t => {
+        let b = document.getElementById('aux-aviso-docs');
+        if (!b) { b = document.createElement('div'); b.id = 'aux-aviso-docs'; document.body.appendChild(b);
+          Object.assign(b.style, { position: 'fixed', top: '70px', right: '20px', zIndex: 2147483647, background: '#fff',
+            border: '2px solid #e8202a', borderRadius: '10px', padding: '10px 14px', font: '14px Arial', maxWidth: '360px',
+            boxShadow: '0 4px 16px rgba(0,0,0,.25)' }); }
+        b.textContent = '👓 ' + t;
+      };
+      aviso('Montando o resumo neste documento...');
+      // espera o editor carregar
+      let alvo = null;
+      for (let i = 0; i < 40 && !alvo; i++) {
+        const ifr = document.querySelector('iframe.docs-texteventtarget-iframe');
+        alvo = ifr && ifr.contentDocument && (ifr.contentDocument.querySelector('[contenteditable=true]') || ifr.contentDocument.body);
+        if (!alvo) await new Promise(r => setTimeout(r, 500));
+      }
+      // título: preenchido DEPOIS de colar, com novas tentativas até o nome aparecer na aba
+      const porTitulo = async () => {
+        for (let i = 0; i < 8 && !document.title.startsWith(d.titulo.slice(0, 20)); i++) {
+          try {
+            const w = document.querySelector('.docs-title-widget');
+            if (w) { for (const t of ['mousedown', 'mouseup']) w.dispatchEvent(new MouseEvent(t, { bubbles: true })); w.click(); }
+            await new Promise(r => setTimeout(r, 400));
+            const ti = document.querySelector('.docs-title-input');
+            if (ti) { ti.focus(); ti.select(); ti.value = d.titulo; ti.dispatchEvent(new Event('input', { bubbles: true }));
+              for (const t of ['keydown', 'keypress', 'keyup'])
+                ti.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })); }
+          } catch (e) { /* tenta de novo */ }
+          await new Promise(r => setTimeout(r, 1500));
+        }
+      };
+      await new Promise(r => setTimeout(r, 800));
+      // cola o conteúdo
+      let colou = false;
+      if (alvo) {
+        try {
+          alvo.focus();
+          const dt = new DataTransfer();
+          dt.setData('text/html', d.html);
+          dt.setData('text/plain', d.texto || '');
+          alvo.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+          await new Promise(r => setTimeout(r, 2500));
+          colou = true; // o Docs desenha a página em "canvas": não dá para ler o texto, mas a colagem funciona
+        } catch (e) { colou = false; }
+      }
+      await porTitulo();
+      if (colou) { aviso('Resumo pronto! O documento já está salvo no seu Google Drive.'); return; }
+      // plano B: deixa na área de transferência e pede um Ctrl+V
+      try {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/html': new Blob([d.html], { type: 'text/html' }), 'text/plain': new Blob([d.texto || ''], { type: 'text/plain' }) })]);
+        aviso('Clique dentro do documento e aperte Ctrl+V para colar o resumo.');
+      } catch (e) {
+        aviso('Não consegui colar sozinho. Clique no documento e aperte Ctrl+V (o resumo está copiado).');
+      }
+    })();
+  }
+
   if (IS_TOP) {
     const broadcast = payload => send({ cmd: 'broadcast', payload });
 
@@ -654,6 +824,7 @@
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button data-c="curso" title="Entra em cada módulo, conclui e passa para o próximo">⏭ Fazer curso inteiro</button>
           <button data-c="start">▶ Assistir aula</button>
+          <button data-c="resumir" title="Vira as páginas, resume e cria um Google Docs na sua conta">📝 Resumo no Docs</button>
           <button data-c="stop">⏸ Parar</button>
           <button data-c="export">📦 Baixar material</button>
           <button data-c="diag" title="Use se algo não funcionar">🔍</button>
@@ -662,7 +833,8 @@
           <input type="checkbox" id="aux-salvar" checked> Clicar "Salvar e sair" no final
         </label>
         </div>
-        <div id="aux-status" style="margin-top:6px;font-size:12px;color:#444">Pronto.</div>`;
+        <div id="aux-status" style="margin-top:6px;font-size:12px;color:#444">Pronto.</div>
+        <div id="aux-ia" style="margin-top:4px;font-size:11px;color:#666"></div>`;
       Object.assign(box.style, {
         position: 'fixed', right: '16px', bottom: '16px', zIndex: 2147483647, background: '#fff',
         border: '2px solid #e8202a', borderRadius: '10px', padding: '10px 12px', width: '300px',
@@ -683,8 +855,10 @@
           clickByText(/vamos l[aá]/i);
           return;
         }
-        broadcast({ cmd: c });
-        setStatus(c === 'start' ? 'Pedido enviado à aula...' : c === 'export' ? 'Exportando...' : c === 'diag' ? 'Gerando diagnóstico...' : 'Parando...');
+        if (c === 'resumir') prepararIA(); // usa o clique para começar o download da IA do Chrome, se preciso
+        broadcast(c === 'resumir' ? { cmd: c, force: true } : { cmd: c });
+        setStatus(c === 'start' ? 'Pedido enviado à aula...' : c === 'export' ? 'Exportando...' : c === 'diag' ? 'Gerando diagnóstico...' :
+          c === 'resumir' ? 'Lendo as páginas para resumir...' : 'Parando...');
       });
       document.body.appendChild(box);
       if (!IS_UNIFLEURY) { // "curso inteiro" depende da lista de módulos da UniFleury
@@ -703,6 +877,22 @@
       box.querySelector('[data-c=min]').textContent = min ? '+' : '–';
     }
     function setStatus(t) { const s = document.getElementById('aux-status'); if (s) s.textContent = t; }
+    async function prepararIA() {
+      // Precisa rodar logo após o clique (o Chrome só baixa o modelo com "gesto" da pessoa). Baixa uma vez só.
+      try {
+        if (typeof LanguageModel === 'undefined') return;
+        const av = await LanguageModel.availability();
+        if (av !== 'downloadable' && av !== 'downloading') return;
+        const s = await LanguageModel.create({ monitor(m) {
+          m.addEventListener('downloadprogress', e => {
+            const pct = Math.round((e.loaded || 0) * 100);
+            const b = document.getElementById('aux-ia');
+            if (b) b.textContent = pct < 100 ? `⬇ Baixando a IA do Chrome (uma vez só): ${pct}%` : '✅ IA do Chrome pronta para os próximos resumos.';
+          });
+        } });
+        s.destroy && s.destroy();
+      } catch (e) { /* sem IA: segue com o resumo simples */ }
+    }
 
     // ---------- modo "curso inteiro" (módulo por módulo) ----------
     const courseIdFromPath = () => (location.pathname.match(/\/course\/([^/]+)/) || [])[1];
@@ -800,6 +990,14 @@
       if (location.pathname === lastPath) return;
       lastPath = location.pathname;
       if (IS_UNIFLEURY && /\/course\//.test(location.pathname)) buildPanel();
+      // Uninter: ao abrir a aula (Rota de aprendizagem), resume sozinho e cria o Google Docs.
+      if (/(^|\.)uninter\.com$/.test(location.hostname) && /\/ava\/web\/roa\//.test(location.pathname)) {
+        buildPanel();
+        setStatus('👓 Aula aberta. Em alguns segundos começo a ler e resumir...');
+        await sleep(6000);
+        broadcast({ cmd: 'resumir' });
+        return;
+      }
       if (!IS_UNIFLEURY) return; // automações de navegação abaixo são só da UniFleury
       // Sessão expirou: a tela de boas-vindas só precisa do clique (login corporativo já salvo no Chrome).
       // Nunca digita senha: se aparecer tela pedindo senha, o usuário faz.
