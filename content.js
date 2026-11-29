@@ -509,25 +509,103 @@
       status(`📦 Material salvo em Downloads/AuxiliarAprendizado/${title.slice(0, 40)}...`, true);
     }
 
+    // ---------- páginas com "1 de 12" e seta de próxima (ex.: Uninter, apostilas em slides) ----------
+    function findPagerNext() {
+      const re = /(próxim|proxim|next|avançar|avancar|seguinte|arrow-right|seta-direita|btn-prox|right-arrow|chevron-right|angle-right)/i;
+      return deepAll('button, a, [role=button], div, span, img, i').filter(el => {
+        if (!visible(el) || el.closest('#aux-aprendizado')) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width > 220 || r.height > 220) return false; // setas são pequenas
+        const t = textOf(el);
+        const meta = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' +
+          (typeof el.className === 'string' ? el.className : '') + ' ' + (el.getAttribute('alt') || '');
+        return /^[>›»❯→]$/.test(t) || (re.test(meta) && t.length < 25) || /^(próxima|proxima|avançar|avancar|next)$/i.test(t);
+      }).sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left)[0] || null; // a mais à direita
+    }
+    function pageCounter() {
+      const el = deepAll('div, span, p, li').filter(visible).find(e => e.children.length <= 3 &&
+        /^\s*(\d{1,3})\s*(de|of|\/)\s*(\d{1,3})\s*$/i.test(textOf(e)));
+      const m = el && textOf(el).match(/(\d{1,3})\s*(de|of|\/)\s*(\d{1,3})/i);
+      return m ? { atual: +m[1], total: +m[3] } : null;
+    }
+    function textoVisivel() {
+      return (document.body.innerText || '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    }
+    async function percorrerPaginas() {
+      const paginas = [];
+      let ultimo = '', iguais = 0;
+      for (let i = 0; i < 120; i++) {
+        const c = pageCounter();
+        const t = textoVisivel();
+        if (t && t !== ultimo) { paginas.push({ n: c ? c.atual : paginas.length + 1, texto: t }); ultimo = t; iguais = 0; }
+        else iguais++;
+        status(`📄 Lendo página ${c ? c.atual + ' de ' + c.total : paginas.length}...`);
+        if ((c && c.atual >= c.total) || iguais >= 2) break;
+        const prox = findPagerNext();
+        if (!prox) break;
+        prox.click();
+        await sleep(1800);
+      }
+      return paginas;
+    }
+    function midiasDaPagina() {
+      const links = deepAll('a[href]').map(a => ({ t: textOf(a), h: a.href }))
+        .filter(l => /\.(mp4|mp3|m4a|pdf|webm)(\?|$)/i.test(l.h) || /v[ií]deo|[áa]udio|libras|pdf|apostila|download/i.test(l.t));
+      const vids = deepAll('video, audio, source').map(v => v.currentSrc || v.src).filter(s => s && !s.startsWith('blob:'));
+      return { links, vids };
+    }
+
     function diagnostico() {
       const info = {
         url: location.href,
+        quadroPrincipal: IS_TOP,
+        ehAula: isAulaFrame(),
+        tamanhoTexto: (document.body.innerText || '').length,
+        amostraTexto: (document.body.innerText || '').slice(0, 400),
+        quadrosDentro: deepAll('iframe').map(f => (f.src || '').slice(0, 150) + ' | ' + Math.round(f.getBoundingClientRect().width) + 'px'),
+        contadorPaginas: pageCounter(),
+        setaProxima: (() => { const s = findPagerNext(); return s ? (s.tagName + ' | ' + textOf(s).slice(0, 20) + ' | ' + (s.className || '').toString().slice(0, 80)) : null; })(),
         videos: deepAll('video').length,
+        midias: midiasDaPagina(),
         botoes: deepAll('button, a, [role=button]').filter(visible).map(b => textOf(b).slice(0, 40) + ' | ' + (b.className || '').toString().slice(0, 60)).slice(0, 80),
         expansiveis: deepAll('[aria-expanded]').length,
         abas: deepAll('[role=tab]').length,
         perguntas: findQuiz()
       };
-      send({ cmd: 'download', course: 'diagnostico', files: [{ name: 'diagnostico-aula.json', content: JSON.stringify(info, null, 1), type: 'application/json' }] });
+      const nome = 'diagnostico-' + (location.hostname + location.pathname).replace(/[^a-z0-9]+/gi, '-').slice(0, 60) + '.json';
+      send({ cmd: 'download', course: 'diagnostico', files: [{ name: nome, content: JSON.stringify(info, null, 1), type: 'application/json' }] });
       status('🔍 Diagnóstico salvo em Downloads/AuxiliarAprendizado/diagnostico.', true);
     }
 
+    async function exportarPaginas() {
+      const titulo = clean(document.title || location.hostname);
+      const paginas = await percorrerPaginas();
+      const m = midiasDaPagina();
+      const md = [`# ${titulo}`, '', `Fonte: ${location.href}`, `Exportado em: ${new Date().toLocaleString('pt-BR')}`,
+        `Páginas lidas: ${paginas.length}`, ''];
+      paginas.forEach(p => md.push(`## Página ${p.n}`, p.texto, ''));
+      md.push('## Vídeos, áudios e arquivos', ...(m.links.length ? m.links.map(l => `- ${l.t || '(link)'}: ${l.h}`) : ['(nenhum link encontrado)']),
+        ...m.vids.map(v => `- vídeo/áudio: ${v}`));
+      const videosJson = m.vids.map((v, i) => ({ licao: 1, titulo_licao: titulo, key: `video${i + 1}`, url: v, captions: [], video_ok: v, legendas_ok: [] }));
+      send({ cmd: 'download', course: titulo, files: [
+        { name: 'material.md', content: md.join('\n'), type: 'text/markdown' },
+        { name: 'videos.json', content: JSON.stringify(videosJson, null, 1), type: 'application/json' }] });
+      status(`📦 ${paginas.length} página(s) salvas em Downloads/AuxiliarAprendizado/${titulo.slice(0, 40)}`, true);
+    }
+
     chrome.runtime.onMessage.addListener(msg => {
-      if (['start', 'stop', 'export', 'diag'].includes(msg.cmd) && !isAulaFrame()) return;
+      if (msg.cmd === 'diag') { // diagnóstico vale para qualquer quadro com conteúdo
+        if (IS_TOP || (document.body && (document.body.innerText || '').length > 50)) diagnostico();
+        return;
+      }
+      if (msg.cmd === 'export' && !IS_UNIFLEURY && !isAulaFrame() && (pageCounter() || findPagerNext()) &&
+          (document.body.innerText || '').length > 200) { exportarPaginas(); return; }
+      if (['start', 'stop', 'export'].includes(msg.cmd) && !isAulaFrame()) return;
       if (msg.cmd === 'start') assistir();
       else if (msg.cmd === 'stop') { running = false; status('⏸ Parado.', true); }
-      else if (msg.cmd === 'export') exportar();
-      else if (msg.cmd === 'diag') diagnostico();
+      else if (msg.cmd === 'export') {
+        if (!IS_UNIFLEURY && pageCounter()) exportarPaginas(); else exportar();
+      }
     });
   }
 
