@@ -1275,7 +1275,7 @@
     function luz() {
       const l = document.getElementById('aux-luz'), v = document.getElementById('aux-vivo');
       if (!l || !v) return;
-      const parado = /^(pronto\.|✅|⚠️|⏸|⏭|📦 material salvo)/i.test(ultimoTexto.trim()) || !ultimaAcao;
+      const parado = /^(pronto\.|✅|⚠️|⏸|⏭|🔍|📦 material salvo|👓 abra)/iu.test(ultimoTexto.trim()) || !ultimaAcao;
       const seg = Math.round((Date.now() - ultimaAcao) / 1000);
       if (parado) { l.textContent = '⚪'; v.textContent = ultimaAcao ? '⚪ PARADO (terminou ou foi parado)' : ''; v.style.color = '#666'; }
       else if (seg < 90) { l.textContent = '🟢'; v.textContent = `🟢 RODANDO — última ação há ${seg} s`; v.style.color = '#1a7f37'; }
