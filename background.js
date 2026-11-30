@@ -26,12 +26,23 @@ async function signature() {
   }
   return s;
 }
+// O Chrome põe o background para dormir: o que fica só na memória se perde. Por isso compara
+// (1) a versão do manifest.json no disco com a versão carregada e (2) a assinatura guardada no storage.
 async function checkUpdate() {
+  const rodando = chrome.runtime.getManifest().version;
+  let noDisco = rodando;
+  try { noDisco = (await (await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' })).json()).version; } catch (e) { /* manifest em edição */ }
   const sig = await signature();
-  if (lastSig && sig !== lastSig) {
+  const { auxSig } = await chrome.storage.local.get('auxSig');
+  const mudou = noDisco !== rodando || (auxSig && auxSig.v === rodando && auxSig.s !== sig);
+  if (mudou) {
     const { auxCurso } = await chrome.storage.local.get('auxCurso');
-    if (!auxCurso || !auxCurso.ativo) { chrome.runtime.reload(); return; }
+    // Curso rodando há menos de 3 h: espera terminar. Mais que isso, é marca esquecida: atualiza.
+    const rodandoCurso = auxCurso && auxCurso.ativo && Date.now() - (auxCurso.inicio || 0) < 3 * 60 * 60 * 1000;
+    if (!rodandoCurso) { await chrome.storage.local.remove('auxSig'); chrome.runtime.reload(); return; }
+    return;
   }
+  if (!auxSig || auxSig.v !== rodando) await chrome.storage.local.set({ auxSig: { v: rodando, s: sig } });
   lastSig = sig;
 }
 chrome.alarms && chrome.alarms.create('auxUpdate', { periodInMinutes: 0.5 });
