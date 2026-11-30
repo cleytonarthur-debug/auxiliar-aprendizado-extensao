@@ -102,10 +102,26 @@ function soltarDepurador(tabId) {
 }
 chrome.debugger.onDetach.addListener(src => depurando.delete(src.tabId));
 
+// Histórico das últimas 400 ações (vai junto no diagnóstico 🔍): hora, lição (#/lessons/...) e o que fez.
+let fila = Promise.resolve();
+function registrar(texto, sender) {
+  const hora = new Date().toLocaleTimeString('pt-BR');
+  const onde = ((sender && sender.url) || '').replace(/^.*?(#\/lessons\/[^/?#]{0,12}).*$/, '$1').replace(/^https?:\/\/[^/]+/, '').slice(0, 60);
+  const ver = chrome.runtime.getManifest().version;
+  fila = fila.then(async () => {
+    const { auxHistorico = [] } = await chrome.storage.local.get('auxHistorico');
+    const ult = auxHistorico[auxHistorico.length - 1];
+    if (ult && ult.endsWith(texto)) return; // não repete a mesma linha
+    auxHistorico.push(`${hora} v${ver} ${onde} | ${texto}`);
+    await chrome.storage.local.set({ auxHistorico: auxHistorico.slice(-400) });
+  }).catch(() => {});
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabId = sender.tab && sender.tab.id;
   if (tabId == null) return;
 
+  if (msg.cmd === 'log') { registrar(msg.text, sender); return; }
   if (msg.cmd === 'criarDoc') { abrirDoc(msg.titulo, msg.html, msg.texto); return; }
 
   if (msg.cmd === 'notebookJob') { // a aula manda o material; abrimos o NotebookLM
@@ -155,6 +171,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   } else if (msg.cmd === 'status') {
     // Do quadro da aula para o painel (quadro principal = frameId 0).
     chrome.tabs.sendMessage(tabId, { cmd: 'status', text: msg.text, done: msg.done }, { frameId: 0 });
+    registrar(msg.text, sender);
   } else if (msg.cmd === 'download') {
     chrome.storage.local.get('auxCurso').then(({ auxCurso }) => {
     // No modo curso inteiro, cada módulo vira uma subpasta do curso.

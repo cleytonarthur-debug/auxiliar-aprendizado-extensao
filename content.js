@@ -770,8 +770,13 @@
         expansiveis: seguro(() => deepAll('[aria-expanded]').length),
         abas: seguro(() => deepAll('[role=tab]').length),
         perguntas: seguro(findQuiz),
-        textoDaAula: seguro(() => textoVisivel().slice(0, 1500))
+        textoDaAula: seguro(() => textoVisivel().slice(0, 1500)),
+        licaoAtual: seguro(() => { const p = lessonPosition(); return p ? `${p.atual} de ${p.total}` + (p.doCurso ? ' (dados do curso)' : ' (menu)') : null; }),
+        licoesIncompletas: seguro(() => licoesIncompletas().length),
+        quizNaTela: seguro(() => ({ terminado: quizTerminado(), cartaoAtivo: !!deepAll('[class*=quiz-card--active]').find(visible) }))
       };
+      // Histórico das últimas ações (gravado pelo background): mostra ONDE e QUANDO travou.
+      try { info.historico = ((await chrome.storage.local.get('auxHistorico')).auxHistorico || []).slice(-150); } catch (e) { /* sem histórico */ }
       const nome = 'diagnostico-' + (location.hostname + location.pathname).replace(/[^a-z0-9]+/gi, '-').slice(0, 60) + '.json';
       // IA embutida do Chrome (Gemini Nano): grátis e local. No máximo 8 s esperando a resposta.
       let ia;
@@ -1307,6 +1312,7 @@
     }
     let ultimaAcao = 0, ultimoTexto = 'Pronto.';
     function setStatus(t) {
+      if (t !== ultimoTexto) send({ cmd: 'log', text: t }); // vai para o histórico (os da aula já vão pelo 'status')
       ultimaAcao = Date.now(); ultimoTexto = t;
       const s = document.getElementById('aux-status'); if (s) s.textContent = t;
       luz();
