@@ -16,6 +16,8 @@
     // a página principal e os quadros do player (QrScorm, AICC, Blank page) nunca agem.
     const p = location.pathname;
     if (/\/scormcontent\//i.test(p)) return true;
+    // Curso gamificado (ex.: "Jornada do Código de Confiança"): não é Rise; reconhece pelo texto da tela.
+    if (IS_UNIFLEURY && ehJornada()) return true;
     if (IS_UNIFLEURY) return false;
     if (/story_html5|index_lms/i.test(p)) return true;
     if (document.querySelector('[class*=lesson-nav-link], [class*=blocks-lesson], [class*=lesson-main]')) return true;
@@ -23,6 +25,14 @@
     // Outros sites: a página/quadro com vídeo visível, desde que não exista um quadro de aula dentro dela.
     if (IS_TOP && [...document.querySelectorAll('iframe')].some(f => f.getBoundingClientRect().width > 300)) return false;
     return [...document.querySelectorAll('video')].some(v => v.getBoundingClientRect().width > 0);
+  }
+  // Jornada gamificada da UniFleury: mapa com "Fase N", cartas, abas, sanfonas, carrosséis e vídeos com casos.
+  const RE_JORNADA = /complete todas as intera[çc][õo]es|clique para continuar|clique (nas|em cada) (cartas?|abas?|setas?|imagens?)|nova conquista|passaporte da integridade|atividade do case/i;
+  function ehJornada() {
+    const txt = document.body ? (document.body.innerText || '') : '';
+    if (!RE_JORNADA.test(txt) && !/fase\s*\d+[\s\S]*fase\s*\d+[\s\S]*fase\s*\d+/i.test(txt)) return false;
+    // O quadro de cima (player com "Salvar e sair") tem a aula num iframe grande dentro: esse não age.
+    return ![...document.querySelectorAll('iframe')].some(f => f.getBoundingClientRect().width > 300);
   }
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const send = msg => { try { chrome.runtime.sendMessage(msg); } catch (e) { /* extensão recarregada */ } };
@@ -47,6 +57,61 @@
   const noMenu = el => !!el.closest('[class*=sidebar], [class*=lesson-nav], [class*=nav-sidebar], header') ||
     (!!el.closest('nav') && !el.closest('[class*="block-"], [class*=carousel], [class*=process]'));
   const disabled = el => el.disabled || el.getAttribute('aria-disabled') === 'true' || /disabled/i.test(el.className || '');
+
+  // =====================================================================
+  //  VÍDEOS SEMPRE EM 2x (todos os quadros, mesmo quando o play vem do site ou da pessoa)
+  // =====================================================================
+  // Liga/desliga pelo painel ("Vídeos sempre em 2x"); padrão: ligado.
+  let sempre2x = true;
+  try {
+    chrome.storage.local.get('auxSempre2x').then(({ auxSempre2x }) => { sempre2x = auxSempre2x !== false; });
+    chrome.storage.onChanged.addListener(ch => { if (ch.auxSempre2x) sempre2x = ch.auxSempre2x.newValue !== false; });
+  } catch (e) { /* fora da extensão (teste) */ }
+  const menuTentado = new WeakSet();
+  const brigas = new WeakMap();
+  // Plano B: quando o player insiste em voltar para 1x, usa o menu de velocidade (engrenagem) do próprio player.
+  async function velocidadePeloMenu(v) {
+    if (menuTentado.has(v)) return;
+    menuTentado.add(v);
+    let root = v.parentElement;
+    const reMenu = /(velocidade|speed|playback|rate|settings|configura|engrenagem|gear|cog)/i;
+    const dados = x => (x.getAttribute('aria-label') || '') + ' ' + (x.getAttribute('title') || '') + ' ' + (x.className || '');
+    for (let i = 0; i < 6 && root; i++, root = root.parentElement) {
+      const b = [...root.querySelectorAll('button, [role=button], [class*=setting], [class*=speed], [class*=rate]')]
+        .find(x => visible(x) && reMenu.test(dados(x)));
+      if (!b) continue;
+      b.click();
+      await sleep(600);
+      const op = [...root.querySelectorAll('*')].filter(x => visible(x) && x.children.length === 0)
+        .find(x => /^(2|2x|2,0x|2\.0x|2 x|2,0|2\.0)$/i.test(textOf(x).replace(/×/g, 'x')));
+      if (op) { op.click(); await sleep(300); }
+      else { b.click(); } // não achou a opção: fecha o menu
+      return;
+    }
+  }
+  // Só nos sites de curso (UniFleury/qranio, Uninter). Em YouTube, Instagram etc. a pessoa assiste normal;
+  // nesses sites o 2x só vale quando a própria extensão toca a aula (▶ Assistir aula).
+  const SITE_CURSO = /(^|\.)(qranio\.com|uninter\.com|grupouninter\.com\.br)$/i.test(location.hostname) ||
+    location.protocol === 'file:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname); // (simuladores de teste)
+  function forcar2x(v) {
+    if (!SITE_CURSO || !sempre2x || !v || v.tagName !== 'VIDEO') return;
+    if (v.playbackRate < 2) {
+      // Proteção contra "cabo de guerra" com o player: no máximo 30 correções por vídeo a cada minuto.
+      const agora = Date.now(), c = brigas.get(v) || { n: 0, t: agora };
+      if (agora - c.t > 60000) { c.n = 0; c.t = agora; }
+      if (++c.n > 30) { brigas.set(v, c); velocidadePeloMenu(v); return; }
+      brigas.set(v, c);
+      try { v.playbackRate = 2; } catch (e) { /* vídeo ainda sem dados */ }
+      // Se o player desfez em 2 s, tenta pelo menu do próprio player (uma vez por vídeo).
+      setTimeout(() => { if (sempre2x && !v.paused && v.playbackRate < 2) velocidadePeloMenu(v); }, 2000);
+    }
+  }
+  // Fase de captura: pega o play/ratechange de qualquer <video> da página, inclusive dentro de players de terceiros.
+  for (const ev of ['play', 'playing', 'loadedmetadata', 'ratechange']) {
+    document.addEventListener(ev, e => forcar2x(e.target), true);
+  }
+  // Vídeos que já estavam tocando antes da extensão carregar (ou em shadow DOM): confere a cada 3 s.
+  if (SITE_CURSO) setInterval(() => { if (sempre2x) for (const v of deepAll('video')) if (!v.paused && v.playbackRate < 2) forcar2x(v); }, 3000);
 
   // =====================================================================
   //  QUADRO DA AULA
@@ -241,7 +306,8 @@
       return null;
     }
     async function darPlay(v) {
-      if (!v.paused) return;
+      if (!v.paused || terminados.has(v)) return; // vídeo que já chegou ao fim não volta a tocar
+
       const b = botaoPlay(v);
       if (b) { b.click(); await sleep(800); }
       if (v.paused) { try { await v.play(); } catch (e) { /* bloqueado */ } }
@@ -282,6 +348,8 @@
           v.muted = true; keepRate();
           // Notícia a cada 15 s (o painel mostra que está vivo): "vídeo 40 de 255 s".
           if (++tique % 15 === 0) status(`Tocando vídeo em 2x: ${Math.round(v.currentTime)} de ${Math.round(dur)} s...`);
+          // Vídeo interativo (Jornada): pausou para uma pergunta do caso -> sai daqui para o laço responder.
+          if (v.paused && !v.ended && casoNaTela()) { pausouPorPergunta.add(v); clearInterval(chk); clearTimeout(t); res(); return; }
           if (v.paused && !v.ended) darPlay(v); // o player pausa ao rolar: retoma
         }, 1000);
       });
@@ -289,6 +357,11 @@
       // Confere se chegou ao fim; se não, libera para tentar de novo (até 2 vezes por vídeo).
       const fim = terminados.has(v) || v.ended || (isFinite(v.duration) && v.currentTime >= v.duration - 2);
       const s = srcOf(v);
+      if (pausouPorPergunta.has(v)) { // não conta como tentativa: depois da resposta o vídeo continua
+        pausouPorPergunta.delete(v); doneVideos.delete(v); doneSrc.delete(s);
+        doneSrc.delete(location.hash + '|' + Math.round(v.duration || 0));
+        return;
+      }
       if (!fim && running) {
         tentativas[s] = (tentativas[s] || 0) + 1;
         if (tentativas[s] <= 2) {
@@ -300,6 +373,10 @@
     }
     const tentativas = {};
     const terminados = new WeakSet(); // vídeos que já chegaram ao fim (não tocar de novo)
+    let modoJornada = false;
+    const pausouPorPergunta = new WeakSet(); // vídeo interativo parado numa pergunta do caso
+    // Qualquer vídeo que chegou ao fim (mesmo tocado pelo site depois de uma resposta) fica marcado.
+    document.addEventListener('ended', e => { if (e.target && e.target.tagName === 'VIDEO') terminados.add(e.target); }, true);
 
     async function playPendingVideos() {
       // Só vídeos que aparecem na tela (o Rise pode ter cópias escondidas).
@@ -309,7 +386,8 @@
         if (!running) return;
         if (doneVideos.has(v) || v.ended || terminados.has(v)) continue;
         const durKey = location.hash + '|' + Math.round(v.duration || 0);
-        if ((srcOf(v) && doneSrc.has(srcOf(v))) || (v.duration && doneSrc.has(durKey))) {
+        // (Na Jornada cada fase tem o próprio vídeo, mesmo com o mesmo arquivo: não pula pelo endereço.)
+        if (!modoJornada && ((srcOf(v) && doneSrc.has(srcOf(v))) || (v.duration && doneSrc.has(durKey)))) {
           doneVideos.add(v); v.muted = true; v.loop = false; continue;
         }
         if (v.duration) doneSrc.add(durKey);
@@ -561,6 +639,299 @@
       if (running) {
         running = false;
         status('✅ Aula percorrida até o fim.', true);
+      }
+    }
+
+    // =====================================================================
+    //  JORNADA GAMIFICADA (UniFleury, ex.: "Jornada do Código de Confiança")
+    // =====================================================================
+    // Estrutura vista na prática (dez/2026): mapa com "Fase 1..11" e "CHEGADA - Compromisso Ético";
+    // cada fase = capa "FASE N" + "Clique para continuar" + seções que só liberam depois de
+    // "Complete todas as interações" (cartas que abrem janela com X/FECHAR, abas, sanfonas, carrosséis
+    // com seta, imagens com janela), um vídeo "Caso interativo" que PARA numa pergunta A/B/C, e
+    // janelas "Muito bem! / NOVA CONQUISTA / CONQUISTA DESBLOQUEADA / DESAFIO CONCLUÍDO" com CONTINUAR.
+    // REGRAS: nunca clica CHEGADA/Compromisso Ético (avaliação), "Abrir meu passaporte", "Salvar e sair",
+    // "Revisitar o caso"; nunca inicia avaliação, prova ou pesquisa.
+    const RE_PROIBIDO = /(milhas|n[íi]vel (bronze|prata|ouro)|abrir meu passaporte|salvar e sair|revisitar o caso|ver mapa de decis|^op[çc][õo]es$|^chegada\b|compromisso [ée]tico\s*$|avalia[çc][ãa]o (final|de rea)|prova final|^iniciar (a )?(avalia|prova|pesquisa)|pesquisa de satisfa|^sair$)/i;
+    const curto = el => textOf(el).slice(0, 200);
+    const ehClicavel = el => { if (!el || el.nodeType !== 1) return false;
+      if (/^(BUTTON|A)$/.test(el.tagName) || el.getAttribute('role') === 'button' || el.onclick) return true;
+      try { return getComputedStyle(el).cursor === 'pointer'; } catch (e) { return false; } };
+    // Sobe até o elemento que de fato recebe o clique (o de fora que tem "mãozinha").
+    function alvoClicavel(el) {
+      let alvo = null;
+      for (let x = el, i = 0; x && x !== document.body && i < 6; x = x.parentElement, i++) if (ehClicavel(x)) alvo = x;
+      return alvo;
+    }
+    // Elemento mais interno com esse texto, já convertido no alvo clicável.
+    function porTexto(re, raiz = document, ultimo = false) {
+      const els = deepAll('button, a, [role=button], div, span, p, h1, h2, h3, h4, h5, li, label', raiz)
+        .filter(e => visible(e) && !e.closest('#aux-aprendizado') && re.test(textOf(e)) && textOf(e).length < 160);
+      const interno = els.filter(a => !els.some(b => b !== a && a.contains(b)));
+      if (ultimo) interno.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+      for (const e of interno) { const a = alvoClicavel(e) || (ehClicavel(e) ? e : null); if (a && !RE_PROIBIDO.test(textOf(a).slice(0, 60))) return a; }
+      return null;
+    }
+    async function clicar(el, espera = 1200) {
+      if (!el) return false;
+      try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) { /* ok */ }
+      await sleep(250);
+      const r = el.getBoundingClientRect();
+      const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        try { el.dispatchEvent(t.startsWith('pointer') ? new PointerEvent(t, o) : new MouseEvent(t, o)); } catch (e) { /* ok */ }
+      }
+      el.click();
+      await sleep(espera);
+      return true;
+    }
+    const textoTela = () => (document.body.innerText || '').replace(/\s+/g, ' ');
+
+    // ---------- pergunta do caso (A/B/C): é exercício da aula, não a avaliação ----------
+    function casoNaTela() {
+      if (!isAulaFrame() || !ehJornada()) return false;
+      return /atividade do case|situa[çc][ãa]o de compliance|exerc[íi]cio por case/i.test(textoTela()) && opcoesDoCaso().length >= 2;
+    }
+    function opcoesDoCaso() {
+      // Cada alternativa tem um selo com a letra (A, B, C...) e o texto ao lado; o cartão inteiro é clicável.
+      const selos = deepAll('div, span, p, b, strong').filter(e => visible(e) && e.children.length === 0 && /^[A-E]$/.test(textOf(e)));
+      const out = [];
+      for (const s of selos) {
+        let c = s.parentElement;
+        for (let i = 0; i < 4 && c && textOf(c).length < 12; i++) c = c.parentElement;
+        if (!c || textOf(c).length < 12 || textOf(c).length > 400) continue;
+        const alvo = alvoClicavel(c) || c;
+        if (!out.some(o => o.el === alvo)) out.push({ el: alvo, letra: textOf(s), texto: textOf(c).replace(/^[A-E]\s*/, '') });
+      }
+      return out;
+    }
+    // Sem gabarito nos dados: nota pela linguagem do Código de Confiança (o que a aula ensina).
+    // Aprendido nos 11 casos da Jornada: a certa sempre é parar, consultar/verificar e usar o canal oficial;
+    // as erradas aceitam, ignoram, "agilizam", deixam para depois, compartilham ou expõem.
+    function notaOpcao(t) {
+      t = t.toLowerCase();
+      let n = 0;
+      const pos = [/orienta[çc]/, /consult/, /integridade e compliance/, /canal|canais/, /avalia[çc][ãa]o pr[ée]via|due diligence|dilig[êe]ncia/,
+        /verific/, /diretriz/, /n[ãa]o (aceitar|compartilhar|responder|confirmar|enviar|liberar)/, /manter (a calma|os crit[ée]rios)/,
+        /interromp/, /preserv/, /escutar|ouvir|acolh/, /registr/, /declar/, /aguardar|aguarde/, /autoriza/, /respons[áa]ve(l|is)/,
+        /finalidade|necessidade|m[íi]nimo necess/, /separa(r|dos)|descarte adequado/, /boa[- ]f[ée]/, /acionar/, /seguran[çc]a/];
+      const neg = [/ignor/, /depois|mais tarde|regularizar/, /informal/, /rapidamente|agilizar|acelerar|r[áa]pida/, /\bapenas\b|\bs[óo]\b/,
+        /j[áa] que|afinal|pois (o|a|ele|ela)/, /flexibiliz/, /completo|completa/, /aceitar o convite|aceitar a entrevista|aceitar,/,
+        /retira|apagar o nome/, /mesmo sem/, /expor|exp[õo]e/, /opini[ãa]o pessoal/, /descarta(r)? no lixo|lixo comum/, /deixa(r)? (as|os|a|o)/,
+        /no mesmo tom/, /como se nada/, /prometer/, /fazer as reservas/, /pedir que/, /para tornar o processo/];
+      for (const r of pos) if (r.test(t)) n += 2;
+      for (const r of neg) if (r.test(t)) n -= 3;
+      return n;
+    }
+    const tentadasNoCaso = {}; // pergunta -> letras já tentadas (se errar, tenta a próxima melhor)
+    async function responderCaso() {
+      const ops = opcoesDoCaso();
+      if (ops.length < 2) return false;
+      // Chave = pergunta + alternativas (perguntas parecidas em fases diferentes não se misturam).
+      const chave = textoTela().replace(/.*?(situa[çc][ãa]o|atividade do case)/i, '').slice(0, 120) + '|' + ops.map(o => o.texto.slice(0, 40)).join('|');
+      const feitas = tentadasNoCaso[chave] || (tentadasNoCaso[chave] = []);
+      const ordem = ops.filter(o => !feitas.includes(o.letra)).sort((a, b) => notaOpcao(b.texto) - notaOpcao(a.texto));
+      const esc = ordem[0];
+      if (!esc) return false;
+      feitas.push(esc.letra);
+      status(`📝 Caso da aula: escolhendo ${esc.letra} — "${esc.texto.slice(0, 70)}..."`);
+      await clicar(esc.el, 900);
+      const conf = porTexto(/^confirmar( resposta)?$/i);
+      if (conf) await clicar(conf, 1500);
+      return true;
+    }
+    // Errou o caso: o site oferece tentar de novo/continuar. Volta e tenta a próxima alternativa.
+    const errouCaso = () => /n[ãa]o foi a (melhor|a[çc][ãa]o)|resposta incorreta|escolha incorreta|voc[êe] errou|rota (errada|incorreta)|que pena|tente novamente/i.test(textoTela());
+
+    // ---------- fases do mapa ----------
+    async function jornadaEstado() { try { return (await chrome.storage.local.get('auxJornada')).auxJornada || { feitas: [] }; } catch (e) { return { feitas: [] }; } }
+    async function jornadaSalvar(s) { try { await chrome.storage.local.set({ auxJornada: s }); } catch (e) { /* teste */ } }
+    function fasesNoMapa() {
+      const m = new Map();
+      for (const e of deepAll('div, span, p, a, button').filter(x => visible(x) && x.children.length <= 2)) {
+        const mm = textOf(e).match(/^fase\s+(\d{1,2})$/i);
+        if (mm && !m.has(+mm[1])) m.set(+mm[1], e);
+      }
+      return m;
+    }
+    function capaDaFase() { // capa "FASE 3 / Compromissos com..." (só um "Fase N" na tela; o mapa tem vários)
+      const f = fasesNoMapa();
+      return f.size === 1 ? [...f.keys()][0] : null;
+    }
+
+    // ---------- interações da seção (cartas, abas, sanfonas, carrossel, imagens) ----------
+    const vistosJ = new WeakMap(); // elemento -> vezes clicado
+    function janelaAberta() {
+      // Janela por cima: botão FECHAR, X sozinho, ou caixa fixa grande com texto.
+      return porTexto(/^(fechar|close)$/i) ||
+        deepAll('button, [role=button], div, span').find(e => visible(e) && /^[x×✕✖]$/i.test(textOf(e)) && (alvoClicavel(e) || ehClicavel(e))) ||
+        deepAll('[aria-label]').find(e => visible(e) && /^(fechar|close)/i.test(e.getAttribute('aria-label')) && ehClicavel(e));
+    }
+    async function fecharJanela() {
+      const x = janelaAberta();
+      if (!x) return false;
+      await clicar(alvoClicavel(x) || x, 900);
+      return true;
+    }
+    function fixoNaTela(el) {
+      for (let x = el; x && x !== document.body; x = x.parentElement) {
+        try { if (getComputedStyle(x).position === 'fixed') return true; } catch (e) { return false; }
+      }
+      return false;
+    }
+    function itensDaSecao() {
+      const vh = window.innerHeight || 800, vw = window.innerWidth || 1200;
+      const videosNaTela = deepAll('video').filter(visible).map(v => v.getBoundingClientRect());
+      const cands = [];
+      for (const el of deepAll('div, span, li, button, a, img, svg, [role=button], [role=tab]')) {
+        if (!visible(el) || el.closest('#aux-aprendizado')) continue;
+        if (!ehClicavel(el)) continue;
+        if (el.tagName === 'VIDEO' || el.querySelector('video') || el.closest('video')) continue; // clicar no vídeo pausa
+        // Botões por cima do vídeo (▶ do player): os vídeos são tratados à parte; clicar aqui faria tocar de novo.
+        { const r0 = el.getBoundingClientRect(), cx = r0.left + r0.width / 2, cy = r0.top + r0.height / 2;
+          if (videosNaTela.some(q => cx >= q.left && cx <= q.right && cy >= q.top && cy <= q.bottom)) continue; }
+        if (/\b(play|reproduzir|tocar|pause|pausar)\b/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || ''))) continue;
+        if (fixoNaTela(el) && !janelaAberta()) continue; // botões flutuantes (menu, Opções, Mapa de Decisões)
+        const p = el.parentElement;
+        if (p && ehClicavel(p) && p !== document.body) continue; // só o de fora (cursor é herdado pelos filhos)
+        const r = el.getBoundingClientRect();
+        if (r.top < 60 || r.bottom > vh + 2 || r.top > vh) continue;   // fora da tela ou barra de cima
+        const area = r.width * r.height;
+        if (area < 500 || area > vw * vh * 0.6) continue;              // bolinhas do carrossel / fundo
+        const t = textOf(el);
+        if (RE_PROIBIDO.test(t.slice(0, 60)) || linkExterno(el)) continue;
+        if (/^(continuar|clique para continuar|confirmar( resposta)?)$/i.test(t)) continue; // tratados à parte
+        const vezes = vistosJ.get(el) || 0;
+        const semTexto = t.replace(/[^\p{L}\p{N}]/gu, '').length === 0;
+        if (semTexto) {
+          // Seta sem texto: só a da DIREITA (próximo) e no máximo 10 vezes; a da esquerda volta.
+          const caixa = el.parentElement && el.parentElement.getBoundingClientRect();
+          if (!caixa || r.left + r.width / 2 < caixa.left + caixa.width / 2 || vezes >= 10) continue;
+        } else if (vezes >= 1) continue;
+        cands.push(el);
+      }
+      return cands.sort((a, b) => { const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return Math.abs(ra.top - rb.top) > 20 ? ra.top - rb.top : ra.left - rb.left; });
+    }
+    async function interagirNaSecao() {
+      let fez = 0;
+      for (let volta = 0; volta < 25 && running; volta++) {
+        if (await fecharJanela()) { fez++; continue; }
+        const el = itensDaSecao()[0];
+        if (!el) break;
+        vistosJ.set(el, (vistosJ.get(el) || 0) + 1);
+        status('👆 Abrindo: ' + (curto(el).slice(0, 50) || 'seta/item'));
+        await clicar(el, 1300);
+        fez++;
+        // Conteúdo que rola dentro da janela/aba ("Role para continuar"): leva até o fim.
+        for (const s of scrollers()) if (s !== (document.scrollingElement || document.documentElement)) s.scrollTop = s.scrollHeight;
+        await sleep(400);
+        await fecharJanela();
+        if (casoNaTela()) break;
+      }
+      return fez;
+    }
+
+    // O mesmo botão clicado muitas vezes sem efeito (ex.: "Continuar" desabilitado por estilo): para de insistir.
+    const repet = new WeakMap();
+    function naoRepetido(el) { if (!el) return null; const n = (repet.get(el) || 0) + 1; repet.set(el, n); return n <= 6 ? el : null; }
+    async function assistirJornada() {
+      if (running) return;
+      running = true;
+      modoJornada = true;
+      status('🧭 Jornada: começando...');
+      let semAcao = 0, reconferidas = 0, ultimaTela = '';
+      while (running) {
+        const txt = textoTela();
+        // 0) Avaliação final / pesquisa na tela: para e devolve para a pessoa.
+        if (/(avalia[çc][ãa]o final|prova final|pesquisa de satisfa|avalia[çc][ãa]o de rea[çc])/i.test(txt) && !/atividade do case/i.test(txt)) {
+          running = false;
+          status('⚠️ Chegou na avaliação/pesquisa. Essa parte é com você.', true);
+          return;
+        }
+        // 1) Pergunta do caso (vídeo interativo ou "Situação de compliance").
+        if (casoNaTela()) { await responderCaso(); continue; }
+        // 2) Errou o caso: continua/tenta de novo (a próxima tentativa escolhe outra letra).
+        if (errouCaso()) {
+          const b = porTexto(/^(tentar novamente|tente novamente|refazer|voltar|continuar)$/i);
+          if (b) { await clicar(b, 1500); continue; }
+        }
+        // Acertou o caso: zera as tentativas (a próxima pergunta começa do zero).
+        if (/muito bem|boa escolha|a[çc][ãa]o correta|resposta correta/i.test(txt)) for (const k in tentadasNoCaso) delete tentadasNoCaso[k];
+        // 3) Janelas de conquista/acerto e retorno ao mapa.
+        const conquista = /nova conquista/i.test(txt);
+        if (conquista) {
+          const s = await jornadaEstado();
+          if (s.atual && !s.feitas.includes(s.atual)) { s.feitas.push(s.atual); await jornadaSalvar(s); }
+          status(`🏅 Fase ${s.atual || '?'} concluída.`);
+        }
+        const prosseguir = naoRepetido(porTexto(/^clique aqui para prosseguir com o treinamento\.?$/i));
+        if (prosseguir) { await clicar(prosseguir, 4000); continue; }
+        const cont = naoRepetido(porTexto(/^continuar$/i));
+        if (cont) { await clicar(cont, conquista ? 3000 : 1800); continue; }
+        // 4) Capa da fase: guarda o número e entra.
+        const capa = capaDaFase();
+        if (capa) {
+          const s = await jornadaEstado();
+          if (s.atual !== capa) { s.atual = capa; await jornadaSalvar(s); reconferidas = 0; }
+        }
+        // 5) Mapa: abre a próxima fase não concluída. Nunca a CHEGADA.
+        const fases = fasesNoMapa();
+        if (fases.size >= 3 && !porTexto(/^clique para continuar$/i)) {
+          const s = await jornadaEstado();
+          const prox = [...fases.keys()].sort((a, b) => a - b).find(n => !s.feitas.includes(n));
+          if (prox == null) {
+            running = false;
+            status(`✅ Jornada: as ${fases.size} fases foram concluídas. A CHEGADA (Compromisso Ético/avaliação) fica com você.`, true);
+            return;
+          }
+          s.atual = prox; await jornadaSalvar(s);
+          status(`🧭 Abrindo a Fase ${prox} de ${fases.size}...`);
+          const lab = fases.get(prox);
+          if (!naoRepetido(alvoClicavel(lab) || lab)) { running = false; status(`⚠️ A Fase ${prox} não abriu. Abra manualmente e clique ⏭ de novo.`, true); return; }
+          await clicar(alvoClicavel(lab) || lab, 4000);
+          continue;
+        }
+        // 6) Vídeos (sempre em 2x e no mudo; o caso interativo para no meio e o passo 1 responde).
+        const vids = deepAll('video').filter(v => !v.ended && !terminados.has(v));
+        if (vids.length) {
+          // O player começa com um ▶ por cima do vídeo: clica no ▶/"Clique para assistir" se o vídeo nem começou.
+          const v0 = vids.find(v => v.currentTime === 0 && v.paused);
+          if (v0) { const pl = botaoPlay(v0) || porTexto(/^clique para assistir ao v[íi]deo\.?$/i); if (pl) await clicar(pl, 800); }
+          await playPendingVideos();
+          if (casoNaTela()) continue;
+        }
+        // 7) Interações da seção visível.
+        const fez = await interagirNaSecao();
+        // 8) Liberou a próxima seção: "Clique para continuar".
+        // (o aviso "Complete todas as interações" às vezes fica na tela mesmo liberado: tenta o botão assim mesmo)
+        const prox = porTexto(/^clique para continuar$/i, document, true);
+        if (prox && !fez) {
+          const n = (vistosJ.get(prox) || 0) + 1; vistosJ.set(prox, n);
+          if (n <= 3) await clicar(prox, 2000); // o mesmo botão sem efeito 3 vezes: deixa o anti-trava decidir
+        }
+        // 9) Rola para revelar o resto (a Jornada mostra uma seção por vez).
+        let rolou = false;
+        for (const el of scrollers()) { const a = el.scrollTop; el.scrollTop += Math.max(400, (el.clientHeight || innerHeight) * 0.7); if (el.scrollTop !== a) rolou = true; }
+        window.dispatchEvent(new Event('scroll'));
+        await sleep(900);
+        // Só conta como progresso se a TELA mudou (clicar setas/itens que não mudam nada não segura o laço para sempre).
+        const tela = textoTela().slice(-1500);
+        const mudou = tela !== ultimaTela; ultimaTela = tela;
+        if (mudou || rolou) { semAcao = 0; continue; }
+        semAcao++;
+        if (semAcao === 4 && reconferidas < 2) { // tenta de novo o que já tinha clicado (o clique pode não ter "pegado")
+          reconferidas++;
+          status('🔁 Conferindo de novo as interações desta parte...');
+          for (const el of deepAll('*')) vistosJ.delete(el);
+        }
+        if (semAcao >= 10) {
+          running = false;
+          status('⚠️ Travei nesta parte da Jornada (não achei o próximo passo). Clique 🔍 e me mande o arquivo.', true);
+          return;
+        }
+        status(`Procurando o próximo passo na Jornada (${semAcao})...`);
+        await sleep(1500);
       }
     }
 
@@ -942,7 +1313,7 @@
       }
       if (msg.cmd === 'export' && !isAulaFrame() && ehLeitor) { exportarPaginas(); return; }
       if (['start', 'stop', 'export'].includes(msg.cmd) && !isAulaFrame()) return;
-      if (msg.cmd === 'start') assistir();
+      if (msg.cmd === 'start') { if (ehJornada()) assistirJornada(); else assistir(); }
       else if (msg.cmd === 'stop') { running = false; status('⏸ Parado.', true); }
       else if (msg.cmd === 'export') {
         if (!IS_UNIFLEURY && pageCounter()) exportarPaginas(); else exportar();
@@ -1255,6 +1626,9 @@
         <label style="display:block;margin-top:6px;font-size:12px">
           <input type="checkbox" id="aux-salvar" checked> Clicar "Salvar e sair" no final
         </label>
+        <label style="display:block;margin-top:2px;font-size:12px" title="Vale para qualquer vídeo das aulas, inclusive os que você mesmo der play">
+          <input type="checkbox" id="aux-2x" checked> Vídeos sempre em 2x
+        </label>
         </div>
         <div id="aux-status" style="margin-top:6px;font-size:12px;color:#444">Pronto.</div>
         <div id="aux-vivo" style="margin-top:4px;font-size:11px;font-weight:700;color:#666"></div>
@@ -1294,6 +1668,9 @@
           c === 'resumir' ? 'Lendo as páginas para resumir...' : 'Parando...');
       });
       document.body.appendChild(box);
+      const c2 = box.querySelector('#aux-2x');
+      chrome.storage.local.get('auxSempre2x').then(({ auxSempre2x }) => { c2.checked = auxSempre2x !== false; });
+      c2.addEventListener('change', () => chrome.storage.local.set({ auxSempre2x: c2.checked }));
       const bc = box.querySelector('[data-c=curso]');
       if (EH_UNINTER && /roteiro/i.test(location.hash + location.pathname)) {
         bc.textContent = '📚 Resumir todas as aulas';
@@ -1439,6 +1816,7 @@
         }
         return;
       }
+      if (msg.done && /^✅ Jornada:/.test(msg.text)) { await chrome.storage.local.set({ auxCurso: null }); return; }
       if (msg.done && /percorrida até o fim/.test(msg.text)) {
         const chk = document.getElementById('aux-salvar');
         const cur = await getCurso();

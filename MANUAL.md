@@ -31,12 +31,19 @@ A extensão se atualiza sozinha quando os arquivos mudam, mas só fora de um cur
 | **🔍** | Diagnóstico, para quando ela travar (veja a seção 6) |
 | **– / +** | Minimiza ou abre o painel |
 | Caixinha "Salvar e sair no final" | Clica em "Salvar e sair" quando a aula acaba |
+| Caixinha "Vídeos sempre em 2x" | Ligada: **todo** vídeo das aulas toca em 2x, até os que você mesmo der play. Se o player voltar para 1x sozinho, ela escolhe 2x na engrenagem ⚙ do próprio player |
 
 A linha de baixo do painel mostra o que ela está fazendo agora ("Tocando vídeo...", "Indo para: ...").
 
 ---
 
 ## 3. Na UniFleury (o jeito mais fácil)
+
+> **Cursos em formato de "Jornada"** (mapa com Fase 1, Fase 2..., cartas, abas, vídeos com casos A/B/C,
+> milhas e passaporte, como a "Jornada do Código de Confiança"): o mesmo **⏭ Fazer curso inteiro** ou
+> **▶ Assistir aula** funciona. Ela abre fase por fase, clica nas cartas/abas/setas, assiste o vídeo em 2x,
+> responde o caso da aula e volta ao mapa. **Ela para antes da CHEGADA (Compromisso Ético)**: essa parte e a
+> avaliação ficam com você.
 
 1. Abra o curso, na página com a lista de módulos (onde aparecem "Módulo 1 0/1", "Módulo 2 0/1"...).
    O painel aparece sozinho.
