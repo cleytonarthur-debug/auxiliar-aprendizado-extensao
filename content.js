@@ -89,12 +89,9 @@
       return;
     }
   }
-  // Só nos sites de curso (UniFleury/qranio, Uninter). Em YouTube, Instagram etc. a pessoa assiste normal;
-  // nesses sites o 2x só vale quando a própria extensão toca a aula (▶ Assistir aula).
-  const SITE_CURSO = /(^|\.)(qranio\.com|uninter\.com|grupouninter\.com\.br)$/i.test(location.hostname) ||
-    location.protocol === 'file:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname); // (simuladores de teste)
+  // Vale para TODO site (pedido do dono). A caixinha "Vídeos sempre em 2x" do painel desliga.
   function forcar2x(v) {
-    if (!SITE_CURSO || !sempre2x || !v || v.tagName !== 'VIDEO') return;
+    if (!sempre2x || !v || v.tagName !== 'VIDEO') return;
     if (v.playbackRate < 2) {
       // Proteção contra "cabo de guerra" com o player: no máximo 30 correções por vídeo a cada minuto.
       const agora = Date.now(), c = brigas.get(v) || { n: 0, t: agora };
@@ -111,7 +108,7 @@
     document.addEventListener(ev, e => forcar2x(e.target), true);
   }
   // Vídeos que já estavam tocando antes da extensão carregar (ou em shadow DOM): confere a cada 3 s.
-  if (SITE_CURSO) setInterval(() => { if (sempre2x) for (const v of deepAll('video')) if (!v.paused && v.playbackRate < 2) forcar2x(v); }, 3000);
+  setInterval(() => { if (sempre2x) for (const v of deepAll('video')) if (!v.paused && v.playbackRate < 2) forcar2x(v); }, 3000);
 
   // =====================================================================
   //  QUADRO DA AULA

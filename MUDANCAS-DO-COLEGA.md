@@ -31,3 +31,7 @@
 - **"Sempre em 2x" restrito aos sites de curso** (`SITE_CURSO` em content.js): qranio.com, uninter.com, grupouninter.com.br, file: e localhost.
 - **Motivo:** o content.js roda em todos os sites, então YouTube, Instagram e WhatsApp Web iam para 2x, e a extensão tentava abrir a engrenagem deles.
 - O resto da 1.5.8 entrou sem mudança.
+
+## 1.6.0
+
+- A pedido do dono, o "sempre em 2x" voltou a valer em **todo site** (a trava `SITE_CURSO` da 1.5.9 foi retirada). Para desligar, desmarque "Vídeos sempre em 2x" no painel.
